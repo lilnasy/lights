@@ -1,0 +1,21 @@
+#!/bin/bash
+# Release build for Apple Silicon Macs (aarch64-apple-darwin), signed ad hoc,
+# at dist/lights. The dependency audit runs first, so nothing ships with a
+# known advisory; deny.toml is its policy.
+#
+#   scripts/build-mac
+set -euo pipefail
+cd "$(dirname "$0")/.."
+target=aarch64-apple-darwin
+
+cargo deny --locked check advisories sources
+MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --release --locked --target "$target" -p lights
+
+mkdir -p dist
+cp "${CARGO_TARGET_DIR:-target}/$target/release/lights" dist/lights.new
+chmod 755 dist/lights.new
+xattr -c dist/lights.new 2>/dev/null || true
+codesign -f -s - -i local.lights dist/lights.new
+codesign -v --strict dist/lights.new
+mv dist/lights.new dist/lights
+echo "built $PWD/dist/lights ($(du -h dist/lights | cut -f1)), $(file -b dist/lights)"

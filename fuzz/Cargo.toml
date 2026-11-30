@@ -1,0 +1,117 @@
+# libFuzzer targets (cargo-fuzz) for every parser an untrusted LAN peer can
+# feed. Build and run them with `scripts/fuzz`.
+#
+# This is its own workspace (the empty [workspace] below), so the main
+# workspace, its gate and its Cargo.lock never see it. The crates under test
+# expose their private parsers to it through `pub mod fuzzing`, compiled only
+# with `--cfg fuzzing`, which cargo-fuzz sets.
+[package]
+name = "lights-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+lights-core = { path = "../crates/core" }
+lights-domain = { path = "../crates/domain" }
+lights-hap-pairing = { path = "../crates/hap-pairing" }
+lights-hap-server = { path = "../crates/hap-server" }
+lights-tuya = { path = "../crates/tuya" }
+lights-wiz = { path = "../crates/wiz" }
+# The rest are the main workspace's own versions. The harness uses them to
+# play a HomeKit controller (pair-setup, pair-verify, session frames).
+serde_json = "1"
+sha2 = "0.11"
+hkdf = "0.13"
+ed25519-dalek = "3"
+x25519-dalek = "3"
+chacha20poly1305 = "0.11"
+crypto-bigint = { version = "0.7", default-features = false }
+tokio = { version = "1.54", default-features = false, features = ["sync"] }
+
+# Line numbers in crash stacks.
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "http"
+path = "fuzz_targets/http.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "characteristics"
+path = "fuzz_targets/characteristics.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pairings"
+path = "fuzz_targets/pairings.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pair_setup"
+path = "fuzz_targets/pair_setup.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pair_setup_m5"
+path = "fuzz_targets/pair_setup_m5.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pair_verify"
+path = "fuzz_targets/pair_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cipher"
+path = "fuzz_targets/cipher.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wiz_datagram"
+path = "fuzz_targets/wiz_datagram.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wiz_fleet"
+path = "fuzz_targets/wiz_fleet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tuya_stream"
+path = "fuzz_targets/tuya_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tuya_discovery"
+path = "fuzz_targets/tuya_discovery.rs"
+test = false
+doc = false
+bench = false

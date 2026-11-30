@@ -1,0 +1,51 @@
+#!/bin/bash
+# Install dist/lights (from scripts/build-mac) as the daemon's binary and
+# restart the daemon. Needs sudo: the daemon runs as root, so its binary
+# lives in a root-owned directory the user cannot write. Run from your own
+# shell:
+#
+#   sudo scripts/deploy
+#
+# The copy is atomic (temp file + rename in the same directory), so launchd
+# never starts a half-written binary. The old binary is kept as
+# lights.previous next to it.
+set -euo pipefail
+[ "$(id -u)" -eq 0 ] || { echo "run as root: sudo $0" >&2; exit 1; }
+user=${SUDO_USER:-}
+[ -n "$user" ] && [ "$user" != root ] || { echo "run with sudo from your own shell" >&2; exit 1; }
+home=$(dscl . -read "/Users/$user" NFSHomeDirectory | sed 's/^NFSHomeDirectory: //')
+root=$(cd "$(dirname "$0")/.." && pwd)
+src="$root/dist/lights"
+dir=/usr/local/libexec/lights
+label=local.lights
+
+[ -x "$src" ] || { echo "no $src: run scripts/build-mac first" >&2; exit 1; }
+install -d -o root -g wheel -m 755 "$dir"
+
+# Stage next to the target so the final mv is a same-filesystem rename.
+tmp=$(mktemp "$dir/.lights.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+cp "$src" "$tmp"
+chown root:wheel "$tmp"
+chmod 755 "$tmp"
+xattr -c "$tmp" 2>/dev/null || true
+codesign -v --strict "$tmp"   # build-mac signed it; refuse a broken signature
+
+# Hard-link the current binary as lights.previous (lights never goes
+# missing), then swap the new one in.
+[ -e "$dir/lights" ] && ln -f "$dir/lights" "$dir/lights.previous"
+mv -f "$tmp" "$dir/lights"
+trap - EXIT
+echo "installed $dir/lights"
+
+# A running daemon exits on `restart` and launchd (KeepAlive) starts the new
+# binary. The control socket belongs to the user, so ask as the user; if the
+# daemon does not answer, have launchd restart it.
+if ! launchctl print "system/$label" >/dev/null 2>&1; then
+  echo "$label is not loaded; nothing to restart"
+elif sudo -u "$user" env -u LIGHTS_HOME HOME="$home" "$dir/lights" restart; then
+  echo "restart requested; launchd relaunches it (up to 10 s, ThrottleInterval)"
+else
+  echo "the daemon did not answer; restarting it through launchd" >&2
+  launchctl kickstart -k "system/$label"
+fi

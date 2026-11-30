@@ -1,0 +1,94 @@
+{
+  "bridge": {
+    "name": "Example Bridge",
+    "hostname": "example-bridge.local.",
+    "port": 51826,
+    "lan": { "network": "192.0.2.0", "prefix": 24 },
+    "info": {
+      "manufacturer": "lights",
+      "model": "Bridge",
+      "serial": "example-bridge",
+      "firmware": "0.1.0"
+    }
+  },
+  "lights": [
+    {
+      "slug": "reading-lamp",
+      "name": "Reading Lamp",
+      "device": { "kind": "wiz", "mac": "02:00:00:00:00:01" },
+      "kelvin": { "warmest": 2200, "coolest": 6500 },
+      "homekit": {
+        "aid": 2,
+        "info": {
+          "manufacturer": "Example Lighting",
+          "model": "RGBW-1",
+          "name": "Reading Lamp",
+          "serial": "example-0001",
+          "firmware": "1.0.0",
+          "hardware": "1.0"
+        },
+        "lightbulb": {
+          "service": 9,
+          "on": 10,
+          "brightness": 11,
+          "hue": 12,
+          "saturation": 13,
+          "color_temperature": 14
+        }
+      }
+    },
+    {
+      "slug": "desk-lamp",
+      "name": "Desk Lamp",
+      "device": { "kind": "wiz", "mac": "02:00:00:00:00:02" },
+      "kelvin": { "warmest": 2200, "coolest": 6500 },
+      "homekit": {
+        "aid": 3,
+        "info": {
+          "manufacturer": "Example Lighting",
+          "model": "RGBW-1",
+          "name": "Desk Lamp",
+          "serial": "example-0002",
+          "firmware": "1.0.0",
+          "hardware": "1.0"
+        },
+        "lightbulb": {
+          "service": 9,
+          "on": 10,
+          "brightness": 11,
+          "hue": 12,
+          "saturation": 13,
+          "color_temperature": 14
+        }
+      }
+    },
+    {
+      "slug": "hall-light",
+      "name": "Hall Light",
+      "device": {
+        "kind": "tuya",
+        "device_id": "example0tuya0device01",
+        "mac": "02:00:00:00:00:03"
+      },
+      "kelvin": { "warmest": 2700, "coolest": 6500 },
+      "homekit": {
+        "aid": 4,
+        "info": {
+          "manufacturer": "Example Lighting",
+          "model": "TW-RGB",
+          "name": "Hall Light",
+          "serial": "example-0003",
+          "firmware": "2.0.0"
+        },
+        "lightbulb": {
+          "service": 8,
+          "on": 9,
+          "brightness": 10,
+          "hue": 11,
+          "saturation": 12,
+          "color_temperature": 13
+        }
+      }
+    }
+  ]
+}

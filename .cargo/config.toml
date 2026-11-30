@@ -1,0 +1,4 @@
+# Supply chain: never resolve a crate version younger than a week.
+# This program holds the HomeKit bridge's private key.
+[registry]
+global-min-publish-age = "7 days"

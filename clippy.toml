@@ -1,0 +1,13 @@
+# Budgets that keep every function small enough to review in one screen.
+# scripts/complexity enforces cyclomatic complexity separately (limit 10).
+cognitive-complexity-threshold = 12
+too-many-lines-threshold = 50
+too-many-arguments-threshold = 5
+excessive-nesting-threshold = 4
+type-complexity-threshold = 150
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-print-in-tests = true

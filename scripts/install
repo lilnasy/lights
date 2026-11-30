@@ -1,0 +1,90 @@
+#!/bin/bash
+# Install and start the lights LaunchDaemon (runs as root). Run once, from
+# your own shell:
+#
+#   sudo scripts/install
+#
+# The daemon must already be in a mode that cannot touch HomeKit
+# (`lights mode drivers` or `standby`), so installing it never puts a second
+# bridge on the network before you mean it to; `lights mode bridge` then
+# hands HomeKit over, without sudo. Safe to re-run (it reloads the plist).
+# Remove with `sudo scripts/uninstall`.
+set -euo pipefail
+[ "$(id -u)" -eq 0 ] || { echo "run as root: sudo $0" >&2; exit 1; }
+user=${SUDO_USER:-}
+[ -n "$user" ] && [ "$user" != root ] || { echo "run with sudo from your own shell" >&2; exit 1; }
+home=$(dscl . -read "/Users/$user" NFSHomeDirectory | sed 's/^NFSHomeDirectory: //')
+group=$(id -gn "$user")
+root=$(cd "$(dirname "$0")/.." && pwd)
+label=local.lights
+template="$root/deploy/lights.plist.template"
+plist_dst="/Library/LaunchDaemons/$label.plist"
+state="$home/Library/Application Support/lights"   # HOME in the plist
+log=/Library/Logs/lights/lights.log
+bin=/usr/local/libexec/lights/lights
+
+# Wait (up to 10 s) until launchd no longer lists a service, so a reload
+# never overlaps with the old process.
+wait_gone() {
+  for _ in $(seq 20); do launchctl print "$1" >/dev/null 2>&1 || return 0; sleep 0.5; done
+  echo "$1 is still loaded" >&2; return 1
+}
+
+# Preconditions: refuse before touching anything.
+case "$home" in /*) ;; *) echo "no home directory for $user" >&2; exit 1 ;; esac
+case "$home" in *[\|\&\<]*) echo "home path $home cannot go in the plist" >&2; exit 1 ;; esac
+[ -x "$root/dist/lights" ] || { echo "missing $root/dist/lights: run scripts/build-mac first" >&2; exit 1; }
+for file in hap.json home.json; do
+  [ -f "$state/$file" ] || { echo "missing $state/$file: create it first (docs/setup.md: lights init or lights import-ha for hap.json; deploy/home.example.json for home.json)" >&2; exit 1; }
+done
+mode=standby   # a missing mode file means standby (safe: no HomeKit)
+if [ -f "$state/mode" ]; then mode=$(tr -d '[:space:]' < "$state/mode"); fi
+case "$mode" in
+  standby | drivers) ;;
+  *) echo "mode is '$mode' (only standby or drivers may be installed); as $user, run: \"$root/dist/lights\" mode drivers" >&2
+     exit 1 ;;
+esac
+# One daemon at a time: refuse if another LaunchDaemon already runs lights.
+for other in /Library/LaunchDaemons/*.plist; do
+  [ "$other" = "$plist_dst" ] && continue
+  if grep -qF "$bin" "$other" 2>/dev/null; then
+    echo "$other also runs $bin; remove it first (launchctl bootout, then delete it)" >&2; exit 1
+  fi
+done
+rendered=$(mktemp)
+trap 'rm -f "$rendered"' EXIT
+sed -e "s|@HOME@|$home|g" -e "s|@LOG@|$log|g" "$template" > "$rendered"
+plutil -lint "$rendered" >/dev/null
+
+# The binary, root-owned (a root daemon must not run a user-writable file).
+# scripts/deploy does the atomic, signature-checked copy; if the daemon is
+# already running it also restarts it, which the reload below supersedes.
+"$root/scripts/deploy"
+
+# The log. launchd opens it as root and follows a symlink at its path, so
+# it must sit in a directory only root can change: in one the user can
+# write, any process running as the user could aim root's writes at
+# another file. The file itself is the user's, so they can read it
+# without sudo; launchd only appends to it.
+mkdir -p "$(dirname "$log")"
+chown root:wheel "$(dirname "$log")"
+chmod 755 "$(dirname "$log")"
+[ -f "$log" ] && [ ! -L "$log" ] || { rm -rf "$log"; : > "$log"; }
+chown "$user:$group" "$log"
+chmod 600 "$log"
+
+install -m 644 -o root -g wheel "$rendered" "$plist_dst"
+launchctl bootout "system/$label" 2>/dev/null || true   # re-run: reload
+wait_gone "system/$label"
+launchctl enable "system/$label"                         # undoes uninstall's disable
+launchctl bootstrap system "$plist_dst"
+echo "bootstrapped $label in mode $mode"
+
+cat <<EOF
+
+Check it:
+  launchctl print system/$label | grep -E 'state|pid|last exit'
+  tail -f "$log"
+  $bin doctor
+Next, as $user (no sudo): $bin mode bridge
+EOF

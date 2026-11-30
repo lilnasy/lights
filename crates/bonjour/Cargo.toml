@@ -1,0 +1,17 @@
+[package]
+name = "lights-bonjour"
+description = "Advertise a service through macOS's own mDNSResponder (dns_sd in libSystem)."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+lights-domain = { workspace = true }   # Lan: the network the pinned host name resolves into
+tokio = { workspace = true, features = ["net", "time", "macros", "rt", "sync"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+socket2 = { workspace = true, features = ["all"] }   # raw IGMP socket for the mDNS membership keepalive; "all" gates Type::RAW
+
+[lints]
+workspace = true

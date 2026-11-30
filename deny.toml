@@ -1,0 +1,34 @@
+# Dependency policy for cargo-deny, which scripts/build-mac runs before every
+# Mac build. Only advisories and sources are checked; licences are out of
+# scope.
+
+[graph]
+# The platform the binary is built for.
+targets = ["aarch64-apple-darwin"]
+
+[advisories]
+# Every advisory that applies is an error: vulnerabilities, unmaintained or
+# unsound crates (direct or transitive), and notices (cargo-deny 0.22 has no
+# warn level for those). Yanked versions are errors too.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+# An advisory may be ignored only with the orchestrator's approval, by ID,
+# with a reason: { id = "RUSTSEC-YYYY-NNNN", reason = "..." }.
+ignore = [
+  # curve25519-dalek <=5.0.0: miscomputation only in the AVX-512 backend. The
+  # shipped binary is aarch64-apple-darwin (no AVX-512 backend exists there),
+  # and nothing here sets target-cpu=native, avx512 target features or the
+  # backend cfg. x25519 is unaffected; for Ed25519 the worst case is rejecting
+  # a valid signature, never accepting a forged one. Fixed in 5.1.0, published
+  # 2026-11-29: upgrade with `cargo update -p curve25519-dalek` once it passes
+  # the 7-day min-publish-age (on or after 2026-12-07), then delete this entry.
+  { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend only; target is aarch64. Upgrade to >=5.1.0 after 2026-12-07" },
+]
+
+[sources]
+# crates.io only: no other registries, no git dependencies.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -1,0 +1,22 @@
+#!/bin/bash
+# The quality gate. Every change must pass it before it is reported done.
+#
+#   scripts/check                 # whole workspace
+#   scripts/check -p lights-wiz   # one crate
+#
+# rustfmt, clippy (all lints are errors), tests, then the complexity budget
+# (scripts/complexity). The dependency audit runs before every Mac build
+# instead (scripts/build-mac).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+scope=("$@")
+fmt_scope=("$@")
+if [ ${#scope[@]} -eq 0 ]; then
+  scope=(--workspace)
+  fmt_scope=(--all)
+fi
+
+cargo fmt "${fmt_scope[@]}" --check
+cargo clippy "${scope[@]}" --all-targets --locked -- -D warnings
+cargo test "${scope[@]}" --locked -q
+scripts/complexity "${scope[@]}"

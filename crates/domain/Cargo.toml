@@ -1,0 +1,17 @@
+[package]
+name = "lights-domain"
+description = "What a light is: state, colour and the link between the hub and a bulb driver."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+tokio = { workspace = true, features = ["sync"] }   # link.rs: mpsc + watch channels
+
+[dev-dependencies]
+serde_json = { workspace = true }                    # parity vectors from Home Assistant
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

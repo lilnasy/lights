@@ -1,0 +1,46 @@
+#!/bin/bash
+# Fuzz the parsers an untrusted LAN peer can reach, with cargo-fuzz and
+# libFuzzer. The targets are in fuzz/, one comment block each.
+#
+#   scripts/fuzz [target[,target...]|all] [seconds]   # default: all, 600 s each
+#   FUZZ_JOBS=3 scripts/fuzz http,cipher 600          # FUZZ_JOBS: parallel jobs (default 3)
+#
+# Needs: rustup toolchain install nightly --profile minimal
+#        cargo +nightly install cargo-fuzz --locked
+# Runs the targets one after another. Builds are release with debug
+# assertions and overflow checks, under AddressSanitizer except the
+# pairing-crypto targets, which ASan slows about six-fold and which run only
+# safe Rust of ours. Corpora and crash inputs persist in
+# fuzz/runs/<target>/{corpus,artifacts}, alongside seeds rebuilt by
+# fuzz/seeds.sh on every run; each run's libFuzzer log is
+# fuzz/runs/<target>/log. Reproduce one crash with
+#   cargo +nightly fuzz run -O -a [-s none] <target> fuzz/runs/<target>/artifacts/<artifact>
+set -euo pipefail
+cd "$(dirname "$0")/.."
+targets=${1:-all}
+seconds=${2:-600}
+jobs=${FUZZ_JOBS:-3}
+# Builds without a sanitizer get their own target directory, so switching
+# between the two never rebuilds everything.
+target_dir=${CARGO_TARGET_DIR:-$PWD/fuzz/target}
+
+CARGO_TARGET_DIR=$target_dir cargo +nightly fuzz build -O -a
+[ "$targets" = all ] && targets=$(cargo +nightly fuzz list)
+for t in ${targets//,/ }; do
+  sanitizer=address dir=$target_dir
+  case $t in pair_setup | pair_setup_m5 | pair_verify | cipher) sanitizer=none dir=$target_dir/nosan ;; esac
+  # Room for HTTP's 8 KiB head plus 64 KiB body, and Tuya's 4 KiB frames.
+  max_len=4096
+  case $t in http) max_len=140000 ;; tuya_stream) max_len=20000 ;; esac
+  base=$PWD/fuzz/runs/$t
+  rm -rf "$base/seeds"
+  mkdir -p "$base/corpus" "$base/artifacts"
+  fuzz/seeds.sh "$t" "$base/seeds"
+  # Fork mode keeps going after a crash, timeout or OOM, saving each input.
+  CARGO_TARGET_DIR=$dir cargo +nightly fuzz run -O -a -s "$sanitizer" "$t" "$base/corpus" "$base/seeds" -- \
+    -fork="$jobs" -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1 \
+    -max_total_time="$seconds" -max_len="$max_len" -rss_limit_mb=2048 -timeout=10 \
+    -artifact_prefix="$base/artifacts/" >"$base/log" 2>&1 || true
+  echo "== $t ($sanitizer): $(grep -E 'exec/s' "$base/log" | tail -n 1)"
+  echo "   corpus $(ls "$base/corpus" | wc -l), artifacts: $(ls "$base/artifacts" | tr '\n' ' ')"
+done

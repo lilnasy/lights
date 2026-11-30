@@ -1,0 +1,40 @@
+#!/bin/bash
+# Complexity budget, measured with rust-code-analysis-cli and jq.
+#
+#   scripts/complexity                 # whole workspace
+#   scripts/complexity -p lights-wiz   # one crate
+#
+# Fails when any function's cyclomatic complexity exceeds 10 or any source
+# file exceeds 500 lines. Prints each crate's five most complex functions.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+crate=""
+[ "${1:-}" = "-p" ] && crate=${2:?crate name}
+MAX_CYCLOMATIC=10
+MAX_FILE_LINES=500
+rca=rust-code-analysis-cli
+status=0
+for manifest in crates/*/Cargo.toml; do
+  dir=$(dirname "$manifest")
+  name=$(sed -n 's/^name = "\(.*\)"/\1/p' "$manifest" | head -1)
+  [ -n "$crate" ] && [ "$crate" != "$name" ] && continue
+  report=$(find "$dir/src" -name '*.rs' | sort | while read -r file; do
+    "$rca" -m -O json -p "$file" 2>/dev/null |
+      jq -c --arg file "$file" '.. | objects | select(.kind? == "function")
+        | {file: $file, name, line: .start_line, cyc: (.metrics.cyclomatic.sum | floor),
+           cog: (.metrics.cognitive.sum | floor), sloc: (.metrics.loc.sloc | floor)}'
+  done | jq -s 'sort_by(-.cyc)')
+  count=$(echo "$report" | jq 'length')
+  echo "$name: $count functions, mean cyclomatic $(echo "$report" | jq 'if length > 0 then (map(.cyc) | add / length * 10 | round / 10) else 0 end')"
+  echo "$report" | jq -r '.[0:5][] | "  \(.cyc) cyc  \(.cog) cog  \(.sloc) sloc  \(.name)  \(.file):\(.line)"'
+  over=$(echo "$report" | jq -r --argjson max "$MAX_CYCLOMATIC" \
+    '.[] | select(.cyc > $max) | "  OVER BUDGET: \(.name) cyclomatic \(.cyc) > \($max) at \(.file):\(.line)"')
+  [ -n "$over" ] && { echo "$over"; status=1; }
+  while read -r lines file; do
+    [ "$file" = total ] && continue
+    if [ "$lines" -gt "$MAX_FILE_LINES" ]; then
+      echo "  OVER BUDGET: $file has $lines lines > $MAX_FILE_LINES"; status=1
+    fi
+  done < <(find "$dir/src" -name '*.rs' -print0 | xargs -0 wc -l)
+done
+exit $status

@@ -1,0 +1,25 @@
+[package]
+name = "lights-tuya"
+description = "A Tuya protocol 3.5 bulb over the local network."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+lights-domain = { workspace = true }
+tokio = { workspace = true, features = ["net", "time", "macros", "rt", "io-util"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+aes-gcm = { workspace = true }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+md-5 = { workspace = true }
+getrandom = { workspace = true }
+socket2 = { workspace = true, features = ["all"] }   # "all" gates set_reuse_port (tokio already enables it)
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "lights-wiz"
+description = "Philips WiZ bulbs over the local UDP JSON protocol."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+lights-domain = { workspace = true }
+tokio = { workspace = true, features = ["net", "time", "macros", "rt"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

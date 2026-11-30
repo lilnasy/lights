@@ -1,0 +1,66 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+# Every third-party dependency lives here, with the reason it is needed.
+# Adding one requires the orchestrator's approval (see AGENTS.md).
+[workspace.dependencies]
+lights-domain = { path = "crates/domain" }
+lights-wiz = { path = "crates/wiz" }
+lights-tuya = { path = "crates/tuya" }
+lights-hap-pairing = { path = "crates/hap-pairing" }
+lights-hap-server = { path = "crates/hap-server" }
+lights-bonjour = { path = "crates/bonjour" }
+lights-core = { path = "crates/core" }
+
+tokio = { version = "1.54", default-features = false }   # async sockets, timers, channels
+serde = { version = "1", features = ["derive"] }          # JSON shapes (HAP, WiZ, Tuya, control socket)
+serde_json = "1"               # JSON parsing and output for those shapes, and the state files
+getrandom = "0.4"               # nonces, keys, setup codes
+sha2 = "0.11"                   # HAP SRP/HKDF (SHA-512), Tuya HMAC (SHA-256)
+hmac = "0.13"                   # Tuya session handshake
+hkdf = "0.13"                   # HAP session keys
+ed25519-dalek = "3"             # HAP long-term identity signatures
+x25519-dalek = "3"              # HAP pair-verify key agreement
+chacha20poly1305 = "0.11"       # HAP encrypted sessions and pairing TLV encryption
+aes-gcm = "0.11"                # Tuya protocol 3.5 frames
+md-5 = "0.11"                   # Tuya discovery broadcast key = md5(public constant)
+socket2 = "0.6"                 # Tuya discovery (SO_REUSEPORT on UDP 6667), HAP keepalive timing, Bonjour IGMP keepalive (raw socket); already in the tree via tokio
+crypto-bigint = { version = "0.7", default-features = false, features = ["zeroize"] }   # HAP pair-setup SRP-6a (3072-bit modular exponentiation, constant time)
+
+[workspace.lints.rust]
+unsafe_code = "deny"          # only lights-bonjour's ffi module may allow it
+missing_docs = "warn"
+unused_must_use = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }   # fuzz/ entry points (cargo-fuzz sets it)
+
+[workspace.lints.clippy]
+# Size and complexity budgets; thresholds live in clippy.toml.
+cognitive_complexity = "deny"
+too_many_lines = "deny"
+too_many_arguments = "deny"
+excessive_nesting = "deny"
+type_complexity = "deny"
+# No silent crashes in a daemon.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+# Leftovers.
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "deny"
+print_stdout = "warn"
+print_stderr = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"   # stripping can break the ad-hoc signature, so scripts/build-mac signs again

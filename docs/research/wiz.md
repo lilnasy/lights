@@ -1,47 +1,47 @@
-# WiZ bulbs: notes for the `lights-wiz` driver
+# WiZ bulbs
 
-What WiZ bulbs do over their local UDP protocol, and how `crates/wiz` finds
-and drives them.
+WiZ bulbs speak a small JSON protocol over UDP on the local network, with no
+authentication. This is what they actually send and expect, and how
+`crates/wiz` finds them, drives them and decides whether a command took
+effect.
 
-The code cites two headings here by name: "Mapping to the domain" and
-"Reliability". Keep them.
+The driver was written against Philips WiZ RGBW tunable bulbs. They have one
+white channel, `w`; they also report a `c`, which the driver neither reads nor
+sends. Their whites run from 2200 to 6500 K. That range is set per bulb, as
+`kelvin` in `home.json`.
 
-The driver was developed against Philips WiZ RGBW tunable bulbs. They have one
-white channel, `w` (`c` is unused), and a white range of 2200–6500 K; the range
-is configured per bulb.
+Two things shape most of the driver. A bulb's MAC is the only stable thing
+about it: its address can change whenever it rejoins Wi-Fi, so addresses are
+never stored and every bulb is found by MAC. And the driver's socket is bound
+to every interface, so it reads a datagram only if the sender's address is on
+the home network ([SECURITY.md](../../SECURITY.md)).
 
-A bulb's MAC is its only identity. It can get a new address whenever it rejoins
-Wi-Fi, so the driver does not store addresses and finds each bulb again by MAC.
-
-The protocol has no authentication. The driver reads datagrams only from the
-home network ([SECURITY.md](../../SECURITY.md)).
-
-`wizlight`, `wiz-lights-rust` and `riz` were considered as dependencies and
-not used, because each was too new or too little used.
+In the code, `attempts.rs` times one round of sends, `delivery.rs` follows one
+want, `bulb.rs` holds everything about one bulb, `discovery.rs` does the
+searching and `fleet.rs` routes between them. `lib.rs` lists the rest.
 
 ## Wire protocol
 
-Messages are compact JSON, one per UDP datagram, sent to the bulb's port 38899.
-The driver uses one socket, on port 38900, for everything, so replies and
-pushes arrive on the same port. Requests are written byte-for-byte as
-pywizlight writes them. Parsing is lenient: unknown fields are ignored and
-anything the driver does not use is dropped.
+Each message is one compact JSON object in one UDP datagram, sent to port 38899
+on the bulb. The driver does everything through a single socket bound to port
+38900, so replies and pushes all arrive in the same place. Requests are written
+byte for byte the way pywizlight writes them. Parsing is lenient: fields the
+driver has no use for, `env` and `src` among them, are ignored.
 
-### Read the light
-
-Request, then reply:
+### Reading the light
 
 ```json
 {"method":"getPilot","params":{}}
 {"method":"getPilot","env":"pro","result":{"mac":"020000000001","rssi":-62,"src":"udp","state":false,"sceneId":0,"r":255,"g":127,"b":0,"c":0,"w":0,"temp":0,"dimming":13}}
 ```
 
-`dimming` is a percent. `temp` is in kelvin, and 0 or absent in colour mode.
-`r` `g` `b` `w` are 0–255. `schdPsetId` is present while a rhythm runs.
+`dimming` is a percentage. `temp` is in kelvin, and is 0 or missing when the
+bulb is showing a colour. `r`, `g`, `b` and `w` run 0–255. A `schdPsetId`
+field appears while a rhythm is running.
 
-### Set the light
+### Setting the light
 
-`dimming` is 10–100. The five shapes the driver sends:
+The driver sends five shapes of `setPilot`:
 
 ```json
 {"method":"setPilot","params":{"state":false}}
@@ -51,169 +51,211 @@ Request, then reply:
 {"method":"setPilot","params":{"dimming":80,"r":255,"g":0,"b":0,"w":85,"state":true}}
 ```
 
-The reply is `{"method":"setPilot","env":"pro","result":{"success":true}}`.
-`success:false` or an `error` object is a refusal.
+The bulb answers `{"method":"setPilot","env":"pro","result":{"success":true}}`.
+`success:false` means it refused. So does an error reply, which any request
+can get:
 
-The reply carries no MAC and no request id. It can be matched to a bulb only by
-sender address, and it cannot be matched to a particular command. Much of
-Reliability follows from this.
+```json
+{"method":"getPilot","env":"pro","error":{"code":-32601,"message":"Method not found"}}
+```
+
+A `setPilot` reply carries no MAC and no request id. You can tell which bulb
+sent it only from the sender's address, and you cannot tell which command it
+answers at all. Much of [Reliability](#reliability) follows from this.
 
 ### Identity
 
-`{"method":"getSystemConfig","params":{}}`. The reply has the same envelope and
-carries the bulb's MAC in `result.mac`.
+`{"method":"getSystemConfig","params":{}}` gets a reply in the same envelope
+with the bulb's MAC in `result.mac`. Discovery uses it to ask an address who
+it is.
 
-### Push registration
+### Push
 
-A bulb pushes its state to whoever registered with it. `phoneIp` is the Mac's
-own address on the home network. `phoneMac` is 12 hex digits, which the driver
-picks at random per process. The bulb answers with its MAC and from then on
-pushes `syncPilot` to port 38900 of that address:
+A bulb pushes its state to whoever has registered with it. `phoneIp` is the
+Mac's address on the home network, and `phoneMac` is any 12 hex digits; the
+driver picks them at random each time it starts. The bulb replies with its own
+MAC, and from then on sends `syncPilot` to port 38900 at that address. The
+code keeps WiZ's word for the registering side, so `phone_ip` and `phone_mac`
+there mean the Mac.
 
 ```json
-{"params":{"phoneIp":"192.0.2.20","register":true,"phoneMac":"0200000000fe"},"method":"registration"}
+{"params":{"phoneIp":"192.0.2.10","register":true,"phoneMac":"0200000000fe"},"method":"registration"}
 {"method":"registration","env":"pro","result":{"mac":"020000000001","success":true}}
 {"method":"syncPilot","env":"pro","params":{"mac":"020000000001","rssi":-71,"src":"hb","state":false,"sceneId":0,"temp":6500,"dimming":100}}
 ```
 
-The bulb forgets a registration, so the driver renews it every 20 s, as
-pywizlight does, and at once when a bulb appears at a new address. The Mac's
-address can change, so it is looked up again at each renewal.
+Bulbs forget registrations, so the driver renews each one every 20 s, as
+pywizlight does, and straight away when a bulb turns up at a new address. It
+looks up the Mac's own address again at each renewal, since that can change
+too. If the Mac has no address on the home network, no registration is sent at
+all, nothing is pushed, and the driver is left polling each bulb every 30 s.
 
-A bulb that has just booted announces it with
-`{"method":"firstBeat","env":"pro","params":{"mac":"..."}}`. It has lost the
-registration, so the driver registers again, polls it, and retries any pending
-command.
+A bulb that has just booted says so with
+`{"method":"firstBeat","env":"pro","params":{"mac":"..."}}`. By then it has
+forgotten its registration, so the driver registers again, polls it, and
+retries any command that was still pending.
 
 ## Mapping to the domain
 
-The mapping matches Home Assistant's WiZ integration and pywizlight exactly, so
-a bulb sees the same bytes and HomeKit shows the same values as under Home
-Assistant's HomeKit bridge. It is tested against vectors generated by running
-Home Assistant 2026.5.4 and pywizlight 0.6.3.
+The mapping copies Home Assistant's WiZ integration and pywizlight exactly.
+A bulb gets the same bytes it would get from Home Assistant, and the Home app
+shows the same values it would show through Home Assistant's HomeKit bridge.
+That is deliberate: a home moved over from Home Assistant looks and behaves as
+it did before, and the mapping has a reference to be tested against instead of
+only agreeing with itself.
 
-To the bulb:
+The reference is `crates/wiz/src/pywizlight_vectors.json`, produced by running
+Home Assistant 2026.5.4's and pywizlight 0.6.3's own code. No generator is
+committed. To add vectors, run those same versions with fixed inputs and
+describe what you ran in the file's `_provenance` field.
 
-- `dimming` is never below 10. The hardware cannot go lower.
-- White becomes `temp`, clamped into the bulb's range.
-- Colour becomes `r g b w`, through the same hue/saturation → RGB → RGBW
-  conversion Home Assistant uses.
+Going to the bulb, a white becomes `temp`, clamped into the bulb's range, and
+a colour becomes `r g b w` through the same hue/saturation → RGB → RGBW
+conversion Home Assistant uses. `dimming` runs 10–100 and is never sent below
+10, because the hardware cannot go lower.
 
-From the bulb:
+Coming from the bulb, a non-zero `temp` wins over the RGBW channels. A
+non-zero `sceneId`, or a `schdPsetId`, means a scene or rhythm is running; the
+driver then reports power and brightness but keeps the last colour it knew,
+and falls back to the scene's own colour only if it never knew one. A
+`dimming` of 0 is shown as 1 %. A field missing from a message keeps its
+previous value.
 
-- A non-zero `temp` wins over the RGBW channels.
-- A non-zero `sceneId`, or a `schdPsetId`, means a scene or rhythm is running.
-  The driver reports brightness and power but keeps the last known colour. If
-  no colour was known yet, it uses the scene's.
-- A `dimming` of 0 is shown as 1 %. Missing fields keep their previous value.
+Like Home Assistant, the driver sends colour only when the colour changes.
+What it sends depends on how the wanted state compares with the state the bulb
+last reported:
 
-The driver sends only what differs from the bulb's last reported state, as
-Home Assistant does. A running scene or rhythm survives a message that names
-no colour, so a brightness or power change leaves it running.
-
-| Change | `params` sent |
+| Wanted, against the last report | `params` sent |
 |---|---|
 | Off | `{"state":false}` |
-| Power only | `{"state":true}` |
-| Colour unchanged, anything else | `{"dimming":n,"state":true}` |
-| Colour changed, or no state reported yet | `dimming` with `temp` or `r g b w` |
+| On, same colour and `dimming`, and the bulb was off | `{"state":true}` |
+| On, same colour, any other case | `{"dimming":n,"state":true}` |
+| On, different colour, or nothing reported yet | `dimming` with `temp` or `r g b w` |
+
+This is what keeps scenes alive. A running scene or rhythm survives any
+`setPilot` that names no colour, so changing brightness or power leaves it
+running. So does picking the colour the Home app already shows, because that
+is the last known colour and counts as unchanged. To leave a scene from the
+Home app, pick a different colour.
 
 ## Discovery
 
-The usual WiZ discovery is a UDP broadcast that every bulb answers with its
-MAC. Some networks do not pass broadcasts from the host to the bulbs, while
-unicast to the same bulbs works. On such a network a broadcast finds nothing,
-so the driver also sweeps by unicast.
+WiZ discovery is normally a UDP broadcast that every bulb answers with its
+MAC. On some networks broadcasts from the Mac never reach the bulbs even
+though unicast to the same bulbs works, and there a broadcast finds nothing.
+So the driver does both: it broadcasts, and it sweeps the subnet by unicast.
+Either way the answer carries the bulb's MAC; the code calls such an answer,
+and `firstBeat`, a `Hello`.
 
-The broadcast is a short burst of `registration` messages with
-`register:false`, which bulbs answer without registering anyone. It goes to the
-home network's broadcast address every 30 s. This is the payload, byte for
-byte:
+The broadcast is a burst of 3 `registration` messages, a second apart, with
+`register:false`, which bulbs answer without registering anyone. It goes to
+the home network's broadcast address, and the next burst starts 30 s after
+the last message of the previous one, so bursts begin 32 s apart. The payload
+is pywizlight's, byte for byte; `AAAAAAAAAAAA` and `1.2.3.4` are pywizlight's
+placeholders.
 
 ```json
 {"method":"registration","params":{"phoneMac":"AAAAAAAAAAAA","register":false,"phoneIp":"1.2.3.4","id":"1"}}
 ```
 
-`AAAAAAAAAAAA` and `1.2.3.4` are placeholders, nobody's MAC or address.
+The sweep sends a `getSystemConfig` to one address after another, 10 ms apart
+so it doesn't go out as a single burst. It covers at most the /24 around the
+Mac's own address, even if the home network is larger: a /24 takes about
+2.5 s at that pace, where a /16 would take 11 minutes. If the Mac has no
+address on the home network there is nothing to sweep and only the broadcasts
+go out.
 
-The sweep sends one unicast `getSystemConfig` to each address in turn. It
-covers at most the /24 that holds the Mac's own address, even when the home
-network is larger. It is paced at one address every 10 ms so that it does not
-go out as one burst; at that pace a /24 takes about 2.5 s and a /16 would take
-11 minutes.
+A sweep runs every 30 s while any bulb is missing or offline, and every 5
+minutes once they all answer, to catch a bulb that has quietly moved. An
+unanswered poll or command brings both forward: a broadcast burst starts at
+once unless one is under way, and so does a sweep unless one is already
+running.
 
-A sweep runs every 30 s while any bulb is unfound or offline, and every
-5 minutes while all answer, in case a bulb has changed address. An unanswered
-poll or command starts one at once. When the Mac has no address on the home
-network there is nowhere to sweep, and only the broadcasts go out.
-
-Any datagram that carries a tracked MAC moves that bulb to the sender's
-address. When a datagram arrives from a tracked bulb's address but carries a
-different MAC, even one the driver does not drive, that bulb's address is
-released and it must be found again. Otherwise the newcomer's `setPilot`
-replies, which carry no MAC, would be credited to the wrong bulb.
+Any datagram carrying a tracked MAC moves that bulb to the sender's address.
+If a datagram arrives from a tracked bulb's address but carries a different
+MAC, even the MAC of a bulb the driver doesn't drive, the driver forgets the
+tracked bulb's address and finds it again. Without that, the newcomer's
+`setPilot` replies, which carry no MAC, would be credited to the wrong bulb.
 
 ## Reliability
 
+Both halves below count misses. A miss is a poll or a command round that went
+unanswered: the same datagram sent 4 times, 750 ms apart, with nothing back
+after 3 s.
+
 ### Delivery
 
-The hub's contract with a driver is in
-[ARCHITECTURE.md](../../ARCHITECTURE.md): every want must end up settled, as
-confirmed or abandoned.
+The hub gives the driver a want: the state a light should be in. Every want
+has to end up settled, either confirmed or abandoned. The
+[link contract](../../ARCHITECTURE.md#the-link-contract) has the rest.
 
-The driver sends a command several times in a round. A round with no answer
-counts as a miss. A `setPilot` reply ends the round but confirms nothing: it
-carries no id, and a late reply to an older command must not confirm a newer
-one. On a reply the driver asks the bulb for its state.
+A want is delivered in rounds, each one a `setPilot` worked out from the
+bulb's latest reported state. A `setPilot` reply ends the round but confirms
+nothing, because it has no id and a late reply to an older command must not
+confirm a newer one. The reply makes the driver send a `getPilot`.
 
-A want is confirmed only by a reported state that matches what was sent, from
-a push or a poll. A report that does not match starts another round, worked out
-afresh from that report.
+Only a reported state confirms a want: a push or a poll that matches what was
+sent. A report that doesn't match starts the next round, unless a round is
+still in flight, in which case that round carries on.
 
-A want is abandoned when it is stale, superseded by a newer want, refused by
-the bulb, or still unconfirmed after 3 rounds. While a bulb is unreachable, a
-new round starts only once it has answered something or reappeared, so the
-driver does not keep sending into silence; the staleness limit then settles the
-want.
+A want is abandoned when:
+
+- it goes stale, which is more than 30 s after the hub decided it;
+- a newer want replaces it;
+- the bulb refuses it, with `success:false` or with an error reply that names
+  `setPilot` or names no method (an error naming another method, such as
+  `getPilot`, leaves the want alone);
+- it is still unconfirmed after 3 rounds.
+
+While a bulb is unreachable the driver doesn't keep sending into silence.
+After a missed round, the next one starts only once the bulb has answered
+something or turned up again, and if it never does, the want goes stale and is
+settled that way.
 
 ### Liveness
 
-Push is the normal source of state. The driver polls only when a bulb has gone
-quiet, after a `setPilot` reply, and when a bulb reappears. A bulb is offline
-after 3 misses in a row, about 90 s when polling is the only traffic.
+State normally arrives by push. The driver polls with `getPilot` in three
+cases: when a bulb has sent no state for 30 s, after a `setPilot` reply, and
+when a bulb boots or turns up at a new address. Only a `getPilot` reply or a
+`syncPilot` counts as state. Replies to discovery and registration do not, so
+a bulb that answers nothing else is polled every 30 s.
 
-Answering discovery does not make a bulb online. A bulb that answers discovery
-and registration but not `getPilot` or `setPilot` is reported as "deaf" in its
-note. WiZ bulbs can go deaf like this, or drop off Wi-Fi, until they are
-power-cycled. Once a bulb answers again, the driver finds it on its own, at
-whatever address it now has.
+Three misses in a row make a bulb offline, which is about 90 s when polling is
+the only traffic. Any reply to a request, or a push, clears the count and
+brings the bulb back online. Answering discovery does neither.
 
-A lost ARP entry makes every send fail with "Host is down". The repair is
-outside this crate; see ARP repair in ARCHITECTURE.md.
+WiZ bulbs can get into a state where they answer discovery and registration
+but ignore `getPilot` and `setPilot`, and they stay that way, or drop off
+Wi-Fi altogether, until someone power-cycles them. Once such a bulb is offline
+its note, which `lights doctor` shows on the light's line, reads "answers
+discovery at 192.0.2.20 but not requests (deaf)". When the bulb answers again
+the driver picks it up by itself, at whatever address it has by then.
+
+If the Mac loses its ARP entry for a bulb, every send fails with "Host is
+down". That is repaired outside this crate; see
+[ARP repair](../../ARCHITECTURE.md#arp-repair).
 
 ## Probing by hand
 
-Apple's own `nc` reaches a bulb from any shell:
+`nc` is enough to talk to a bulb:
 
 ```sh
-printf '{"method":"getPilot","params":{}}' | nc -u -w2 <ip> 38899
+printf '{"method":"getPilot","params":{}}' | nc -u -w2 192.0.2.20 38899
 ```
 
-`lights wiz-probe <ip>` asks the same question on its own socket, so it works
-next to a running daemon. Run from a shell, though, it is blocked by macOS
-Local Network privacy (see ARCHITECTURE.md), so a timeout there does not mean
-the bulb is down.
+`lights wiz-probe 192.0.2.20` asks the same question on its own socket, so it
+works alongside a running daemon. From an ordinary shell, though, macOS Local
+Network privacy silently blocks it, so a timeout there doesn't mean the bulb
+is down. Root is exempt; see
+[Why the daemon runs as root](../../ARCHITECTURE.md#why-the-daemon-runs-as-root).
 
-`arp -an` shows whether the Mac can resolve the bulb's address at all;
-`(incomplete)` means the ARP problem.
-
-The [setup guide](../setup.md#9-troubleshooting) covers what an operator can
-fix.
+`arp -an` shows whether the Mac can resolve the bulb's address at all. An
+`(incomplete)` entry is the ARP problem above.
 
 ## Testing
 
-The parts that decide what to send and when are pure, with time passed in, and
-are unit-tested without sockets. Two fuzz targets cover the crate: one feeds it
-a single datagram at a time, the other feeds the whole pure core datagrams from
-inside and outside the home network with time passing. See
-[build.md](build.md).
+Everything that decides what to send and when is pure, with time passed in,
+so it is unit-tested without sockets. There are also two fuzz targets: one
+feeds the crate a single datagram at a time, and the other feeds the whole
+pure core datagrams from inside and outside the home network while time
+passes. [build.md](build.md) explains how to run them.

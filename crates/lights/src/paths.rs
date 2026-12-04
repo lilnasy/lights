@@ -49,9 +49,13 @@ impl Paths {
     /// reads and writes elsewhere. It must belong to whoever owns `$HOME`
     /// (when set), so a symlink planted before the daemon starts cannot
     /// either.
+    ///
+    /// It must also exist already. The daemon never creates it: as root it
+    /// would create a directory wherever such a symlink pointed before the
+    /// owner check could refuse, and a directory root creates is root's, so
+    /// it would fail that check anyway. The CLI creates it, as the user.
     pub fn enter(&self) -> io::Result<Self> {
-        self.ensure_dir()?;
-        std::env::set_current_dir(&self.dir)?;
+        std::env::set_current_dir(&self.dir).map_err(not_entered)?;
         if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
             owned_like(&fs::metadata(".")?, &fs::metadata(home)?)?;
         }
@@ -101,13 +105,24 @@ impl Paths {
         self.dir.join("control.sock")
     }
 
-    /// Create the state directory (owner-only) if it does not exist.
+    /// Create the state directory (owner-only) if it does not exist. For the
+    /// CLI, which runs as the directory's owner; never the daemon (see
+    /// [`Paths::enter`]).
     pub fn ensure_dir(&self) -> io::Result<()> {
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&self.dir)
     }
+}
+
+/// A missing state directory gets a hint at what creates it.
+fn not_entered(error: io::Error) -> io::Error {
+    if error.kind() != io::ErrorKind::NotFound {
+        return error;
+    }
+    let why = "it does not exist (lights init, lights import-ha or lights mode creates it)";
+    io::Error::new(io::ErrorKind::NotFound, why)
 }
 
 /// `dir` must belong to `home`'s owner.
@@ -154,5 +169,14 @@ mod tests {
         let error = owned_like(&roots, &mine).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_state_directory_says_what_creates_it() {
+        let missing = not_entered(io::Error::from(io::ErrorKind::NotFound));
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        assert!(missing.to_string().contains("lights init"), "{missing}");
+        let other = not_entered(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert_eq!(other.kind(), io::ErrorKind::PermissionDenied);
     }
 }

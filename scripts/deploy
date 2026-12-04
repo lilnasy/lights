@@ -20,7 +20,25 @@ dir=/usr/local/libexec/lights
 label=local.lights
 
 [ -x "$src" ] || { echo "no $src: run scripts/build-mac first" >&2; exit 1; }
+
+# Root runs the binary, so only root may be able to change any directory on
+# the way to it: whoever can rename an entry in /usr/local or
+# /usr/local/libexec can swap in a lights directory, and a binary, of their
+# own. Refuse rather than fix it: who owns /usr/local is not this script's
+# to decide.
+root_only() {
+  [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -f %u "$1")" -eq 0 ] &&
+    [ $((8#$(stat -f %Lp "$1") & 8#022)) -eq 0 ] && return 0
+  echo "$1 must be a directory that root owns and only root can write to: $(ls -ld "$1")" >&2
+  return 1
+}
+for parent in /usr/local /usr/local/libexec; do
+  # A missing one is created by install -d below, as root.
+  [ -e "$parent" ] || [ -L "$parent" ] || continue
+  root_only "$parent" || exit 1
+done
 install -d -o root -g wheel -m 755 "$dir"
+root_only "$dir" || exit 1
 
 # Stage next to the target so the final mv is a same-filesystem rename.
 tmp=$(mktemp "$dir/.lights.XXXXXX")

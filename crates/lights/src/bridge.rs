@@ -21,13 +21,9 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex, mpsc, watch};
 
 use crate::doctor::{Health, Probe};
-use crate::log;
-use crate::ownership::{self, Owner};
 
 /// Notifications buffered between the hub and the HAP server.
 pub const NOTIFICATION_BUFFER: usize = 64;
-/// How often `hap.json`'s owner is checked.
-const OWNERSHIP_PERIOD: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Everything the HomeKit runs share.
 pub struct HomeKitSide {
@@ -136,31 +132,6 @@ impl HomeKitSide {
         self.health
             .send_modify(|health| health.bonjour = Probe::down(why));
         result
-    }
-}
-
-impl HomeKitSide {
-    /// The HAP server saves `hap.json` as whoever the daemon runs as (root);
-    /// give it back to the state directory's owner after every save.
-    /// Looking every few seconds is simpler than tracking saves and costs
-    /// one `lstat`; the first look is at once.
-    pub async fn keep_store_owned(&self, owner: Owner) {
-        let mut tick = tokio::time::interval(OWNERSHIP_PERIOD);
-        let mut last_error = None;
-        loop {
-            tick.tick().await;
-            let error = ownership::hand_over(&self.store_path, owner)
-                .err()
-                .map(|e| e.to_string());
-            // Log a failure once, not every few seconds.
-            if error != last_error
-                && let Some(e) = &error
-            {
-                let path = self.store_path.display();
-                log::event("homekit", format!("cannot give {path} to its owner: {e}"));
-            }
-            last_error = error;
-        }
     }
 }
 

@@ -1,24 +1,18 @@
-# Tuya local protocol 3.5: notes for the `lights-tuya` driver
+# Tuya local protocol 3.5
 
-For whoever maintains `crates/tuya`. What is here was learned from tinytuya and
-tuya_local, and it is the specification the code is written against.
+`crates/tuya` controls Tuya RGB+CCT bulbs on the local network: commands go
+over TCP port 6668, and the bulbs announce themselves on UDP port 6667. It
+speaks protocol 3.5 only. Older versions use a different frame (55AA), and
+their broadcasts are ignored.
 
-The code cites three headings here by name: `§ Frame`, `§ Data points` and
-`§ Reliability`. Keep them.
+The protocol as described here was learned from tinytuya and tuya_local, and
+the code is written against this description. The module docs in
+`crates/tuya/src/lib.rs` list the crate's layers.
 
-The driver speaks protocol 3.5 only. It controls RGB+CCT ("RGBCW") bulbs over
-TCP port 6668 and hears them on UDP port 6667. Older versions use a different
-frame (55AA) and are not supported; their broadcasts are ignored.
-
-A Tuya bulb accepts one local TCP connection. While any other local client
-holds it, such as Home Assistant's tuya_local, the driver cannot control the
-bulb.
-
-The local key is a secret. It comes from `secrets.json`, is never logged, and
-is left out of every debug representation. Tests use a dummy key.
-
-The client is our own. `rustuya` claims 3.5 support but was too young to
-depend on.
+A bulb accepts exactly one local TCP connection, so while another client such
+as Home Assistant's tuya_local holds it, we cannot control the bulb. Each bulb
+also has a secret local key, read from `secrets.json`, which must never reach
+a log or a `Debug` output. Tests use a dummy key.
 
 ## Frame
 
@@ -38,25 +32,32 @@ off   len  field
 AAD = bytes 4..18 (reserved, seqno, command, length)
 ```
 
-Our sequence numbers start at 1 on each connection and count up. The bulb uses
-its own counter, so a reply cannot be matched to a request by seqno.
+Our sequence numbers start at 1 on each connection and count up. The bulb runs
+its own counter, so you cannot match a reply to a request by seqno.
 
-The plaintext layout depends on direction and command:
+On the TCP stream, bytes before a prefix are skipped, so the reader resyncs
+after junk. A length field that asks for a body over 4096 bytes is an error
+and ends the session; real frames stay under 300.
 
 | Frame | Plaintext |
 |---|---|
-| Anything from the bulb | 4-byte return code (0 = success), then the body |
+| From the bulb, over TCP | 4-byte return code (0 = success), then the body |
 | A status push from the bulb | Return code, `"3.5"` + 12 zero bytes, JSON |
 | A control request from us | `"3.5"` + 12 zero bytes, JSON |
 | Every other request from us | Body only |
 
-Data points can arrive in any frame. They are read from `dps` or `data.dps` of
-whatever the bulb sends, whatever its command.
+The driver strips the return code and never looks at it, so a non-zero code
+is ignored. A payload that starts with `{` is taken to have no return code,
+which discovery broadcasts may do.
+
+Data points can turn up in any frame, so the driver reads them from whatever
+the bulb sends and does not care which command carried it. A query reply has
+them at `dps`; a push nests them, as `{"protocol":4,"data":{"dps":{...}}}`.
 
 ## Session
 
-The first three frames are sealed under the local key. They agree a session
-key, under which every later frame is sealed.
+The first three frames are sealed under the local key and agree a session key.
+Everything after that is sealed under the session key.
 
 | Step | Command | Direction | Payload |
 |---|---|---|---|
@@ -64,16 +65,22 @@ key, under which every later frame is sealed.
 | 2 | 4 | Bulb to us | Its nonce (16) ‖ HMAC-SHA256(local key, our nonce) (32) |
 | 3 | 5 | Us to bulb | HMAC-SHA256(local key, its nonce) |
 
+While waiting for step 2 the driver skips any frame that is not command 4.
+
 To derive the session key, XOR the two nonces, then AES-128-GCM-encrypt those
-16 bytes under the local key with the first 12 bytes of our nonce as IV. The 16
-ciphertext bytes are the key; the tag is dropped.
+16 bytes under the local key, with the first 12 bytes of our nonce as IV and
+no AAD. The 16 ciphertext bytes are the key; the tag is thrown away.
 
-With a wrong local key the handshake fails at frame authentication and never
-reaches the HMAC check: the bulb's step 2 is sealed under its real key, so
-opening it fails first. A handshake that times out usually means another
-client holds the bulb's one connection.
+A wrong local key never reaches the HMAC check. The bulb cannot open our step
+1, and what it does then decides what we see. If it answers anyway, its step 2
+is sealed under its real key and we fail to open it: "frame failed
+authentication (wrong key?)". If it stays silent, the handshake times out,
+and the note is the same one a busy bulb gives: "bulb did not complete the
+handshake (is another local client connected?)". Nobody has watched a real
+bulb with a wrong key, so which of the two it does is unknown; the test covers
+only the first.
 
-After the handshake:
+After the handshake these are the commands in use:
 
 | Command | Name | Payload |
 |---|---|---|
@@ -82,126 +89,161 @@ After the handshake:
 | 0x09 | Heartbeat | `{"gwId":<id>,"devId":<id>}` |
 | 0x08 | Status push, from the bulb | Only the data points that changed |
 
-The JSON must be compact, with the fields in the order shown. Bulbs ignore
-requests that contain spaces.
+The JSON must be compact, with the fields in the order shown. A bulb ignores
+a request that contains spaces.
 
 ## Discovery
 
-Every few seconds the bulb broadcasts an encrypted frame to UDP 6667 that names
-its device id (`gwId`) and current `ip`. The driver learns the bulb's address
-from it without connecting. No address is ever configured, and until the first
-broadcast arrives the driver has none and does not connect.
+Every few seconds a bulb broadcasts to UDP 6667 the same 6699 frame described
+under [Frame](#frame), as command 0x13, sealed under a broadcast key. The JSON
+inside carries the bulb's device id (`gwId`) and current `ip`, and may be
+padded with NUL bytes, which the driver trims. That is how the driver finds a
+bulb: nobody configures an address, and until the first broadcast arrives the
+driver has none and does not try to connect.
 
-The broadcast key is public: `md5("yGAdlopoPVldABfn")`, a constant in every
-Tuya app. Anyone on the network can therefore forge an announcement, so the
-driver admits one in two steps. It drops a datagram whose sender is outside the
-home network without decrypting it. For the rest, it decrypts the payload and
-also requires the announced address to be on the home network. It connects only
-to addresses admitted this way.
+The broadcast key is `md5("yGAdlopoPVldABfn")`, a constant shipped in every
+Tuya app, so anyone on the network can forge an announcement. The driver
+therefore drops a datagram whose sender is outside the home network before
+decrypting it, and after decrypting also requires the announced address to be
+on the home network. It connects only to addresses that pass both checks.
 
-The port is bound with SO_REUSEADDR and SO_REUSEPORT, so a debug listener or a
-tinytuya scan can run next to the driver.
-
-Tuya broadcasts generally reach the Mac even on networks where the Mac's own
-broadcasts do not reach the bulbs (the WiZ case, [wiz.md](wiz.md)).
+The socket is bound with SO_REUSEADDR and SO_REUSEPORT, which lets you run a
+debug listener or a tinytuya scan next to the driver.
 
 ## Data points
 
-The data points of an RGBCW light, as tuya_local's `rgbcw_lightbulb` uses them:
+These are the data points of an RGBCW light, as tuya_local's `rgbcw_lightbulb`
+uses them:
 
 | DP | Name | Values | Mapping |
 |---|---|---|---|
 | 20 | switch | bool | On/off |
-| 21 | work_mode | `white`, `colour`, `scene`, `music` | Sent with every colour or white change; `scene` and `music` are read like white mode |
+| 21 | work_mode | `white`, `colour`, `scene`, `music` | Which of DPs 22–23 or DP 24 is in force |
 | 22 | brightness | 10–1000 | White mode only; percent × 10 |
-| 23 | colour temperature | 0–1000 | Linear over the bulb's configured white range, rounded half-to-even |
-| 24 | colour_data | 12 hex chars = three u16 | H 0–360, S 0–1000, V 0–1000 |
+| 23 | colour temperature | 0–1000 | 0 is the warmest end; linear over the bulb's `kelvin` range in `home.json`, rounded half-to-even |
+| 24 | colour_data | 12 lowercase hex chars = three u16 | H in degrees 0–360, S and V 0–1000 (percent × 10) |
 
-DPs 23 and 24 match tuya_local exactly and are vector-tested. DP 22 as
-percent × 10 is up to 2 units off tuya_local's mapping and has no reference
-vectors.
+Every command that leaves the bulb on carries DP 21, a brightness-only change
+included. Switching off sends only DP 20, so the bulb keeps its colour for
+next time. In colour mode brightness travels as V inside DP 24, and DP 22 is
+not sent.
 
-Switching off sends only DP 20, so the bulb keeps its colour. A colour change
-carries brightness as V in DP 24 and does not send DP 22.
+When reading, only `colour` selects DP 24. Any other value of DP 21, `scene`
+and `music` among them, is read like white mode, and so is a bulb that has
+not reported DP 21 yet.
 
-Status pushes are partial, so reports are merged into a running picture. A
-light state exists once DP 20 is known, together with DP 24 when DP 21 is
-`colour`, or otherwise with DPs 22 and 23.
+DPs 23 and 24 match tuya_local exactly and are tested against its vectors.
+DP 22 is our own choice. tuya_local starts from Home Assistant's 0–255
+brightness, while the driver is handed a percentage from 1 to 100 and
+multiplies it by 10. The result can be up to 2 units away from what tuya_local
+would send, and there are no reference vectors for it.
+
+Status pushes carry only what changed, so the driver merges them into a running
+picture of the bulb. It has a full light state once it knows DP 20 and either
+DP 24 (when DP 21 is `colour`) or DPs 22 and 23.
 
 ## Delivery
 
-The hub's contract with a driver is in
-[ARCHITECTURE.md](../../ARCHITECTURE.md): every want must end up settled, as
-confirmed or abandoned.
+The hub hands the driver the state Apple Home asked for as a *want*, and the
+driver owes the hub an answer for every one: it must *settle* the want, as
+confirmed or as abandoned. Until then Apple Home shows the want; afterwards it
+shows what the bulb reports. A want is *stale* 30 s after the hub decided it,
+and a stale want is never sent, only settled as abandoned. The full contract is
+in [ARCHITECTURE.md](../../ARCHITECTURE.md#the-link-contract).
 
 This driver confirms a want only when the bulb reports data points equal to
-what was sent. A successful write is not enough, because a frame written into a
-dead socket would leave Apple Home showing a state the bulb never took. The
-bulb's empty acknowledgement of a control request is not enough either.
+what was sent. A successful write proves nothing, since a frame written into a
+dead socket would leave Apple Home showing a state the bulb never took, and
+the bulb's empty acknowledgement of a control request is not proof either.
 
-A want that stays unconfirmed is followed by one query. If that does not
-confirm it, the want is abandoned and Apple Home falls back to what the bulb
-really reports.
+If no matching report arrives within 10 s, the driver sends one query. If
+that does not confirm the want within another 5 s, the want is abandoned.
 
-If the session ends before confirmation, the want counts as unsent and goes out
-on the next session if it is still fresh. A restarted driver settles the
-current want instead of replaying it.
+When the session ends before confirmation, the want counts as unsent and goes
+out on the next session, unless it has gone stale by then.
+
+The daemon can start the driver afresh while it keeps running (see
+[Debugging](#debugging)). A want that was already current when the new run
+started is settled, not replayed.
 
 ## Reliability
 
-The reconnect backoff resets only after a session that stayed up a minute. A
-competing client that holds the single connection can let our handshake succeed
-and then have us dropped seconds later, and resetting on every connect would
-turn that into a reconnect storm.
+After a failed or ended session the driver waits before reconnecting: 1 s,
+doubling to 30 s. The backoff resets only after a session has stayed up for a
+minute. A competing client can let our handshake succeed and then get us
+dropped a few seconds later; resetting on every connect would turn that into
+a reconnect every second.
 
-A bulb is online when it has answered over the session recently. Broadcasts
-alone do not make it online; otherwise a bulb with a wrong key, or one whose
-connection another client holds, would look controllable. Broadcasts do keep a
-bulb that answered recently online through a reconnect, so a dropped socket
-does not flash "No Response" in Apple Home.
+A bulb counts as online when a frame from it arrived over the session in the
+last 20 s. Broadcasts alone are not enough, or a bulb with a wrong key, or one
+that another client holds, would look controllable. But a bulb that answered
+in the last minute stays online through a reconnect as long as its broadcasts
+keep arriving, so a dropped socket does not flash "No Response" in Apple Home.
 
-A broadcast showing a new address ends the session, and the driver reconnects
-there at once, skipping any backoff.
+When a broadcast shows a new address, the driver ends the session and
+reconnects there at once, skipping the backoff.
 
-A silent session is dropped. The driver sends heartbeats and periodic queries,
-so a live bulb is never silent for long.
+A session with no frame from the bulb for 25 s is dropped. The driver sends a
+heartbeat every 10 s and a full query every 30 s, so a live bulb is never
+silent that long.
 
-The reason for the last failure is published as the light's note, which
-`lights doctor` shows. It is cleared when a session comes up.
+| Timing | Value | Where |
+|---|---|---|
+| Heartbeat | 10 s | `health.rs` |
+| Periodic query | 30 s | `health.rs` |
+| Session dropped after silence | 25 s | `health.rs` |
+| Online after a frame | 20 s | `health.rs` |
+| Broadcast counts as recent | 15 s | `health.rs` |
+| Online through a reconnect | 60 s since the last frame | `health.rs` |
+| Reconnect backoff | 1 s, doubling to 30 s | `health.rs` |
+| Session resets the backoff | up 60 s | `health.rs` |
+| TCP connect, handshake | 5 s each | `connection.rs` |
+| Wait for a matching report, then query | 10 s | `delivery.rs` |
+| Wait after that query, then abandon | 5 s | `delivery.rs` |
+| A want goes stale | 30 s | `WANT_TTL` in `crates/domain` |
 
 ## Debugging
 
-The [setup guide](../setup.md#9-troubleshooting) covers what an operator can
-fix. Start from the light's note in `lights doctor`:
+Start from the light's note in `lights doctor`. The
+[setup guide](../setup.md#9-troubleshooting) covers the fixes that need no
+code.
 
-- No address yet: no admitted broadcast has arrived. The bulb is off, has a
-  different device id, speaks another protocol version, or is outside the home
-  network.
-- Authentication fails: the key in `secrets.json` is not the bulb's.
-- The handshake times out, or sessions drop after seconds: another client
-  holds the connection.
-- No TCP answer: the bulb is not reachable at the address it announced. If
-  `arp -an` shows that address as `(incomplete)`, see ARP repair in
-  ARCHITECTURE.md.
+The note holds the last thing that went wrong, and it clears when a session
+comes up or a want is confirmed. A session failure is prefixed with the
+address that was tried.
 
-A key added to `secrets.json` is not picked up until the daemon is restarted.
-Keys are read when a driver run starts, and a run with at least one keyed bulb
-lasts until a socket error. Only when no Tuya light has a key does the driver
-retry by itself.
+| Note | Meaning |
+|---|---|
+| "waiting for the bulb's discovery broadcast on UDP 6667" | No broadcast has been accepted. The bulb is off, has a different device id, speaks another protocol version, or is outside the home network. |
+| "no local key in secrets.json (add it, or run lights import-ha)" | The light has no key, so the driver was not started for it. |
+| "frame failed authentication (wrong key?)" | The key in `secrets.json` is probably not the bulb's. |
+| "bulb did not complete the handshake (is another local client connected?)" | Another client holds the connection, or the key is wrong and the bulb stayed silent. |
+| "bulb closed the connection", "no reply from the bulb for 25 s" | If sessions keep ending this way after a few seconds, another client holds the connection. |
+| "no TCP answer within 5 s", "connection failed: …" | The bulb is not reachable at the address it announced. If `arp -an` shows that address as `(incomplete)`, see [ARP repair](../../ARCHITECTURE.md#arp-repair). |
+| "abandoned want #N: the bulb never reported it" | A command was sent and the bulb never reported the new state. |
+| "abandoned want #N: not delivered within 30 s" | There was no session to send a command on before it went stale. |
 
-## Provenance and risks
+Keys are read from `secrets.json` once, when a driver run starts. A run is one
+pass of the daemon starting the Tuya driver: it starts a task for every bulb
+that has a key, and it ends only on an error from the UDP 6667 socket. A
+bulb's TCP errors stay inside that bulb's task. So a key added while a run is
+going is not seen until you run `lights restart`. The one exception is the
+first key: with no keyed bulb at all the run ends at once and the daemon keeps
+retrying, so that key is picked up without a restart.
+
+## Where the tests come from
 
 Frames and the handshake are byte-for-byte equal to tinytuya 1.18.0. The
-vectors file was generated with a dummy key and device id, and records how. The
-data-point vectors come from tuya_local's own light entity (2026.5.4). The
-discovery decoder is tested on a synthetic broadcast: fictional ids and
-documentation-range addresses, sealed in the real format under the public key.
-
-Fuzzing covers the discovery datagram and what a bulb's connection delivers;
-see [build.md](build.md). Without the local key an attacker reaches only frame
-splitting and failed authentication, but the connection target also treats the
-bulb itself as hostile.
+vectors in `tinytuya_vectors.json` were generated with a dummy key and device
+id. The data-point vectors come from tuya_local's own light entity (2026.5.4).
+The discovery decoder is tested on a synthetic broadcast, sealed in the real
+format under the public key.
 
 The bulb-side frames in the vectors were packed by tinytuya, not captured from
-a bulb. Anything real firmware does differently from tinytuya's model is
-untested.
+a bulb. Wherever real firmware differs from tinytuya's model, the tests will
+not notice.
+
+The discovery datagram and everything a bulb's connection delivers are fuzzed
+([build.md](build.md)). Without the local key an attacker gets no further than
+frame splitting and failed authentication, but the connection fuzz target
+treats the bulb itself as hostile too.

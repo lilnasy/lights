@@ -11,6 +11,7 @@ mod cli;
 mod client;
 mod commands;
 mod control_server;
+mod control_socket;
 mod daemon;
 mod doctor;
 mod events;

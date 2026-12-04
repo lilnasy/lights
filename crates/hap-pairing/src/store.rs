@@ -8,7 +8,7 @@
 
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -145,30 +145,42 @@ fn temporary_path(path: &Path) -> io::Result<PathBuf> {
 
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     // The daemon runs as root in a directory the user owns: never open an
-    // existing path (it could be a planted symlink). Remove any leftover,
-    // then create exclusively; O_EXCL does not follow symlinks.
+    // existing path (it could be a planted symlink, or a hard link to a file
+    // the user does not own). Remove any leftover, then create exclusively;
+    // O_EXCL refuses any existing name and does not follow symlinks.
     match fs::remove_file(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => {}
     }
+    let owner = fs::metadata(directory(path))?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(PRIVATE)
         .open(path)?;
     file.set_permissions(Permissions::from_mode(PRIVATE))?;
+    // The store belongs to its directory's owner, even when root saves it.
+    // Changed through the new file's descriptor, never by name: whoever
+    // owns the directory can put a hard link to any file at a name in it.
+    if file.metadata()?.uid() != owner.uid() {
+        fchown(&file, Some(owner.uid()), Some(owner.gid()))?;
+    }
     file.write_all(bytes)?;
     file.sync_all()
+}
+
+/// The directory `path` is in.
+fn directory(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
 }
 
 /// Make the rename itself durable. Best effort: not every filesystem lets
 /// a directory be synced, and the data is already safe either way.
 fn sync_directory(path: &Path) {
-    let directory = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    if let Ok(directory) = File::open(directory) {
+    if let Ok(directory) = File::open(directory(path)) {
         let _ = directory.sync_all();
     }
 }
@@ -181,6 +193,7 @@ fn invalid(message: &str) -> io::Error {
 mod tests {
     use super::*;
     use crate::testing::{paired_store, vectors};
+    use std::os::unix::fs::symlink;
 
     fn scratch(name: &str) -> PathBuf {
         let dir =
@@ -237,6 +250,49 @@ mod tests {
         let error = Store::load(&path).unwrap_err().to_string();
         assert!(!error.contains("12345"), "{error}");
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// A root file on the same (Data) volume as the temp directory. macOS
+    /// lets any user hard-link a file they do not own, so a program running
+    /// as the user can put this one at either name the store uses. The
+    /// tests run as an ordinary user, so a chown of it would fail; they
+    /// check the save never reaches it at all.
+    const ROOT_FILE: &str = "/private/etc/hosts";
+
+    fn root_file_stamp() -> (u32, u32, u32) {
+        let metadata = fs::metadata(ROOT_FILE).unwrap();
+        assert_eq!(metadata.uid(), 0, "{ROOT_FILE} is not root's");
+        (metadata.uid(), metadata.gid(), metadata.mode())
+    }
+
+    /// Plant names for root's file at `hap.json` and its temp name with
+    /// `plant`, save, and check that both names were replaced by a fresh
+    /// file of the directory owner's and root's file was left alone.
+    fn save_over(name: &str, plant: fn(&str, &Path) -> io::Result<()>) {
+        let before = root_file_stamp();
+        let path = scratch(name);
+        plant(ROOT_FILE, &path).unwrap();
+        plant(ROOT_FILE, &temporary_path(&path).unwrap()).unwrap();
+        paired_store().save(&path).unwrap();
+        assert_eq!(root_file_stamp(), before);
+        let saved = fs::symlink_metadata(&path).unwrap();
+        assert!(saved.is_file());
+        assert_ne!(saved.ino(), fs::metadata(ROOT_FILE).unwrap().ino());
+        let directory = fs::metadata(path.parent().unwrap()).unwrap();
+        assert_eq!((saved.uid(), saved.nlink()), (directory.uid(), 1));
+        assert!(!temporary_path(&path).unwrap().exists());
+        assert!(Store::load(&path).is_ok());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn hard_links_at_either_name_are_replaced_never_chowned() {
+        save_over("hardlink", |target, at| fs::hard_link(target, at));
+    }
+
+    #[test]
+    fn symlinks_at_either_name_are_replaced_never_followed() {
+        save_over("symlink", |target, at| symlink(target, at));
     }
 
     #[test]

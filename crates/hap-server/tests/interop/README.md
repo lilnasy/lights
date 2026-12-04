@@ -1,86 +1,138 @@
 # Interop run: lights-hap-server against aiohomekit
 
-This checks the server against a separate HAP controller implementation:
-[aiohomekit](https://github.com/Jc2k/aiohomekit), the library Home Assistant's
-`homekit_controller` integration uses, version 3.2.20.
+The unit tests check the HAP server against itself. This run checks it against
+someone else's controller: [aiohomekit](https://github.com/Jc2k/aiohomekit)
+3.2.20, the library behind Home Assistant's `homekit_controller` integration.
+It pairs with a test server, reads and writes a lamp, watches for an event and
+unpairs again.
 
-It is not part of `scripts/check`. Run it by hand after changes to pairing,
-framing, HTTP or JSON shapes. It was last run on 2026-11-30, and all ten checks
-passed.
+`scripts/check` doesn't run it, so run it yourself when you change pairing,
+framing, HTTP or the JSON shapes. It was last run on 2026-11-30, and all ten
+checks passed.
 
-## What it covers
+The server side is `examples/interop.rs`: the real server code with one
+in-memory lamp and a throwaway identity. It controls no bulbs and doesn't
+advertise over Bonjour, so it never shows up in the Home app. It accepts
+connections only from loopback addresses (`127.0.0.0/8`), so the controller
+runs on the same machine. The controller is the Python script at the bottom of
+this page.
 
-| Check | HAP behaviour checked |
-|---|---|
-| Identify | Allowed while unpaired |
-| Pair-setup | The whole exchange; the bridge shows as paired only after its last message is sent |
-| Pair-verify, then encrypted requests | The last pair-verify response in plaintext, then encrypted frames |
-| `/accessories` | The JSON shape aiohomekit parses |
-| Reading characteristics | The values and the optional per-entry fields |
-| An unknown characteristic | The "does not exist" status |
-| Writing four values at once | One write reaches the backend |
-| A second verified connection, subscribed | The event arrives there, not at the writer |
-| List pairings | The admin pairing, its id echoed byte-for-byte |
-| Remove own pairing | The response first, then the connection closes |
+Paths like `examples/…` and `src/…` here are relative to `crates/hap-server/`.
 
-## What runs
+## Setup
 
-The server is `examples/interop.rs`. It is the real server code with one
-in-memory lamp and a throwaway identity in place of the production one. It has
-no bulbs and no Bonjour advertisement, so it does not appear in Apple Home. It
-listens on `127.0.0.1` only, so the controller has to run on the same machine.
-
-The controller is the script at the end of this file, run by a Python that has
-aiohomekit installed.
-
-## Python environment
-
-Create the environment once:
+You need a Python environment with aiohomekit in it, made with Python 3.10 or
+later, which aiohomekit 3.2.20 requires. Create it once:
 
 ```sh
 python3 -m venv ~/interop-venv && ~/interop-venv/bin/pip install aiohomekit==3.2.20
 ```
 
-## Steps
+## Running it
 
-Run these from the repository root.
+Run everything from the repository root.
+
+**1. Build the example.** The binary is `target/debug/examples/interop`.
 
 ```sh
-# 1. Build the example (the binary is target/debug/examples/interop).
 cargo build -p lights-hap-server --example interop
+```
 
-# 2. Start it with a fresh throwaway identity; note the device id and setup code.
+**2. Start it with a fresh throwaway identity.**
+
+```sh
 rm -rf /tmp/lights-interop && target/debug/examples/interop 127.0.0.1:51900 /tmp/lights-interop > /tmp/lights-interop.log 2>&1 < /dev/null &
 sleep 1; cat /tmp/lights-interop.log
+```
 
-# 3. Run the controller script (device id and setup code from step 2).
-sed -n '/^```python$/,/^```$/p' crates/hap-server/tests/interop/README.md | sed '1d;$d' | ~/interop-venv/bin/python - <DEVICE-ID> <SETUP-CODE> 51900
+It prints two lines:
 
-# 4. Look at what the server saw, then stop it.
+```text
+device id 02:00:00:00:00:01, setup code 031-45-154, listening on 127.0.0.1:51900
+txt […, ("sf", "1"), …]
+```
+
+The first line is printed before the server has the port; the `txt` line is the
+one that says it is listening. `sf` is 1 while the server is unpaired.
+
+**3. Run the controller script** with the device id and setup code from step 2.
+The script compares the id exactly, so copy it as printed, in upper case, and
+keep the dashes in the code.
+
+```sh
+DEVICE_ID=02:00:00:00:00:01
+SETUP_CODE=031-45-154
+sed -n '/^```python$/,/^```$/p' crates/hap-server/tests/interop/README.md | sed '1d;$d' | ~/interop-venv/bin/python - "$DEVICE_ID" "$SETUP_CODE" 51900
+```
+
+A good run takes a couple of seconds, prints ten lines and exits:
+
+```text
+PASS identify while unpaired
+PASS pair-setup
+PASS pair-verify + /accessories
+PASS read
+PASS missing is -70409
+PASS write
+PASS event on the other connection
+PASS read back
+PASS list pairings
+PASS remove pairing
+```
+
+**4. Look at what the server saw, then stop it.**
+
+```sh
 cat /tmp/lights-interop.log; pkill -x interop; rm -rf /tmp/lights-interop /tmp/lights-interop.log
 ```
 
-Step 2 prints the identity line, with the device id and the setup code, then
-the initial TXT record, in which `sf` is 1 (unpaired).
+After a good run the log has added, in this order:
 
-Step 3 extracts the script from this file, so keep it as the file's only
-`python` code block. Every line it prints starts with `PASS` or `FAIL`, and it
-stops at the first `FAIL`.
+```text
+identify accessory 1
+txt […, ("sf", "0"), …]
+write from connection N: [four values]
+txt […, ("sf", "1"), …]
+```
 
-Step 4 shows each write, each identify and each TXT change the server saw. `sf`
-goes to 0 on pairing and back to 1 after the final remove.
+## What the checks exercise
 
-## If something fails
+`pair-verify + /accessories` is the first request on the encrypted session, so
+it passes only if the switch from plaintext to encrypted frames happened at the
+right moment. Its response is also the only one in the run too long for a
+single 1024-byte frame; every other response fits in one. `missing is -70409`
+asks for a characteristic that doesn't exist and expects HAP's "does not
+exist" status. `write` sets four values in one request, which the server log
+should show as one write. `event on the other connection` waits for the
+resulting event on a second connection that subscribed first; that `EVENT` is
+the only frame the server sends without being asked. `remove pairing` removes
+the pairing the script is using, so the server has to send its response before
+it closes the connection.
 
-Run step 4 before retrying. A server left running from step 2 holds port 51900,
-so a second one cannot start.
+## When it fails
+
+A check that gets the wrong answer prints `FAIL`, the label and what it got,
+and the script stops. Most failures don't get that far: aiohomekit raises, and
+you get a Python traceback instead.
+
+For a framing change, the usual one is a frame aiohomekit can't decrypt. It
+raises `Could not decrypt block` and the request that was waiting fails with
+`AccessoryDisconnectedError`. A frame with the wrong length can instead leave
+aiohomekit waiting for bytes that never come. It gives up on a request after
+30 seconds and on a connection attempt after 10, so a run that has printed
+nothing for a minute is not going to.
+
+After any failure, run step 4, then steps 2 and 3 again. A failed run usually
+leaves the server paired, and a leftover server still holds port 51900.
 
 | Symptom | Where to look |
 |---|---|
-| `FAIL pair-setup`, or an exception in `perform_pair_setup_part*` | Compare the exchange with pyhap's `hap_handler.py` (`_pairing_one/two/three`). |
-| It hangs after pair-verify | The session cipher, or the switch from plaintext to frames in `src/transport.rs`. |
-| `FAIL event ...` | The server log for the write's origin, and how events are routed in `src/router.rs`. |
-| The script cannot connect | Whether step 2 printed the identity line, and whether the port matches. |
+| Step 2 prints an identity line, then an address-in-use error and no `txt` line | A server from an earlier run is still up. Step 3 would talk to that one and fail at identify or pair-setup. Run step 4 and start again. |
+| The script cannot connect | Whether step 2 printed the `txt` line, and whether the port matches. |
+| A traceback from `async_identify` | The server is already paired, from an earlier run. Run step 4 and start again. |
+| A traceback from `finish(PIN)`, or `FAIL pair-setup` | Check the id and code against step 2's output first. Then compare the exchange with pyhap's `hap_handler.py` (`_pairing_one/two/three`). |
+| `Could not decrypt block`, `AccessoryDisconnectedError`, or a hang after pair-verify | The session cipher in `crates/hap-pairing/src/cipher.rs`, or the switch from plaintext to frames in `src/transport.rs`. |
+| `FAIL event ...` | How events reach subscribed connections, in `src/router.rs`. |
 
 ## The controller script
 
@@ -165,3 +217,6 @@ async def main():
 
 asyncio.run(main())
 ```
+
+Step 3 extracts this script with `sed`, so keep it the only `python` block in
+the file.

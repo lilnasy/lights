@@ -1,9 +1,7 @@
 //! The daemon's side of the control socket: one JSON [`Request`] line in,
 //! one JSON [`Response`] line out, then the connection closes.
 
-use std::fs;
 use std::io;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -14,15 +12,15 @@ use lights_core::hub::{Hub, HubError};
 use lights_domain::Change;
 use lights_hap_server::{Stats, Txt};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixStream;
 use tokio::sync::{Notify, watch};
 
 use crate::change;
+use crate::control_socket;
 use crate::doctor::{self, Health, Inputs};
 use crate::instance::Privileges;
 use crate::log;
 use crate::mode::{Chosen, Mode};
-use crate::ownership;
 
 /// Longest request line accepted; real ones are under 200 bytes.
 const MAX_REQUEST: u64 = 4096;
@@ -48,9 +46,10 @@ pub struct Context {
     pub restart: Notify,
 }
 
-/// Listen on `path` (mode 0600) and answer requests one at a time.
+/// Listen on `path`, where only the state directory's owner and root can
+/// connect, and answer requests one at a time.
 pub async fn serve(path: &Path, context: &Context) -> io::Result<()> {
-    let (listener, _bound) = bind(path, context.privileges)?;
+    let (listener, _bound) = control_socket::bind(path, context.privileges)?;
     log::event("control", format!("listening on {}", path.display()));
     loop {
         let (stream, _) = listener.accept().await?;
@@ -58,75 +57,6 @@ pub async fn serve(path: &Path, context: &Context) -> io::Result<()> {
             log::event("control", format!("request failed: {e}"));
         }
     }
-}
-
-/// A socket file this process bound. Removed when the server stops (the
-/// daemon exiting drops it), so the CLI sees "not running" afterwards; a
-/// process that never bound the socket never removes it.
-struct Bound<'a>(&'a Path);
-
-impl Drop for Bound<'_> {
-    fn drop(&mut self) {
-        // Nothing useful to do if it is already gone.
-        let _ = fs::remove_file(self.0);
-    }
-}
-
-/// Bind `path` for `privileges.owner` so that only that user and root can
-/// connect (connecting needs write permission on the socket).
-///
-/// As the user, set mode 0600. As root, never change a mode by path in the
-/// user's directory: `chmod` follows a symlink swapped in after `bind`, and
-/// std has no `lchmod`. The creation mode (launchd's umask) must already
-/// deny group and others write; the bind is refused if it does not.
-fn bind(path: &Path, privileges: Privileges) -> io::Result<(UnixListener, Bound<'_>)> {
-    remove_stale(path)?;
-    let listener = UnixListener::bind(path)?;
-    let bound = Bound(path);
-    if privileges.root {
-        refuse_shared(path)?;
-    } else {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
-    ownership::hand_over(path, privileges.owner)?;
-    Ok((listener, bound))
-}
-
-/// Fails when group or others could write to (so connect to) `path`.
-fn refuse_shared(path: &Path) -> io::Result<()> {
-    let mode = fs::symlink_metadata(path)?.mode();
-    if others_can_connect(mode) {
-        let why = format!(
-            "{} was created mode {:o}; set Umask 077 for the daemon",
-            path.display(),
-            mode & 0o777
-        );
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
-    }
-    Ok(())
-}
-
-/// Connecting to a Unix socket needs write permission on it.
-fn others_can_connect(mode: u32) -> bool {
-    mode & 0o022 != 0
-}
-
-/// Remove a socket left by a previous run, but never a live one or a file
-/// that is not a socket.
-fn remove_stale(path: &Path) -> io::Result<()> {
-    let metadata = match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        other => other?,
-    };
-    if !metadata.file_type().is_socket() {
-        let why = format!("{} exists and is not a socket", path.display());
-        return Err(io::Error::new(io::ErrorKind::AlreadyExists, why));
-    }
-    if std::os::unix::net::UnixStream::connect(path).is_ok() {
-        let why = format!("another daemon is answering on {}", path.display());
-        return Err(io::Error::new(io::ErrorKind::AddrInUse, why));
-    }
-    fs::remove_file(path)
 }
 
 async fn answer(stream: UnixStream, context: &Context) -> io::Result<()> {
@@ -339,39 +269,6 @@ mod tests {
         );
         let standby = context(Mode::Standby);
         assert!(message(set(&standby, "desk-lamp", &ON)).contains("standby mode"));
-    }
-
-    #[test]
-    fn only_owner_write_keeps_others_out() {
-        assert!(!others_can_connect(0o140_755));
-        assert!(!others_can_connect(0o140_700));
-        assert!(others_can_connect(0o140_775));
-        assert!(others_can_connect(0o140_757));
-    }
-
-    #[tokio::test]
-    async fn only_the_binder_removes_the_socket() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("lights-sock-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("control.sock");
-        let user = Privileges {
-            root: false,
-            owner: Owner::of(&dir).unwrap(),
-        };
-        let (listener, bound) = bind(&path, user).unwrap();
-        let mode = fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-        drop((listener, bound));
-        assert!(!path.exists());
-        fs::write(&path, "not a socket").unwrap();
-        assert!(bind(&path, user).is_err());
-        assert!(
-            path.exists(),
-            "a file this process did not bind was removed"
-        );
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

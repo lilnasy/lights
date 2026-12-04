@@ -6,13 +6,16 @@
 //! on `daemon.lock` for as long as it runs; the kernel drops the lock when
 //! the process exits, however it exits.
 
-use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
+use std::fs::{self, File, Metadata, TryLockError};
 use std::io;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::ownership::{self, Owner};
 use crate::paths::Paths;
+
+/// Owner read/write only.
+const PRIVATE: u32 = 0o600;
 
 /// Who the daemon runs as, and who its files belong to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,12 +34,10 @@ pub struct Instance {
     pub privileges: Privileges,
 }
 
-/// Become the only daemon for `paths`, or say who already is.
+/// Become the only daemon for `paths`, whose directory must already exist
+/// (the daemon never creates it: see [`Paths::enter`]), or say who already
+/// is.
 pub fn claim(paths: &Paths) -> Result<Instance, String> {
-    paths.ensure_dir().map_err(|e| {
-        let dir = paths.shown().display();
-        format!("cannot create the state directory {dir}: {e}")
-    })?;
     let privileges = privileges(paths)?;
     let lock = lock(paths, privileges.owner)?;
     Ok(Instance {
@@ -70,27 +71,25 @@ fn lock(paths: &Paths, owner: Owner) -> Result<File, String> {
         }
         Err(TryLockError::Error(e)) => return Err(failed("lock", e)),
     }
-    ownership::hand_over_open(&file, &path, owner).map_err(|e| failed("hand over", e))?;
     Ok(file)
 }
 
 /// Open the lock file without following a symlink planted in the user's
-/// directory. It is never removed and recreated (a live daemon may hold a
-/// lock on it), so: create it with `create_new`, which refuses any existing
-/// name, symlinks included; or open the existing one read-only (enough to
-/// lock) and accept it only if it is a regular file owned by `owner` or root.
+/// directory, and without changing the owner of anything that is already
+/// there: the user can hard-link a file they do not own, root's binary
+/// included, at this name (see [`crate::ownership`]). It is never removed
+/// and recreated (a live daemon may hold a lock on it), so either create it
+/// with [`ownership::create_owned`], which refuses any existing name and
+/// hands the new file to `owner`, or open the existing one read-only (enough
+/// to lock) and use it as it is, only if it is a regular file that already
+/// belongs to `owner`.
 fn open_lock(path: &Path, owner: Owner) -> io::Result<File> {
     refuse_non_file(path)?;
-    let created = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path);
-    let file = match created {
+    let file = match ownership::create_owned(path, owner, PRIVATE) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => File::open(path)?,
         other => other?,
     };
-    trusted(&ownership::same_file(&file, path)?, path, owner)?;
+    owned_by(&ownership::same_file(&file, path)?, path, owner)?;
     Ok(file)
 }
 
@@ -103,15 +102,19 @@ fn refuse_non_file(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Only the state directory's owner or root may have made the lock file.
-fn trusted(named: &Metadata, path: &Path, owner: Owner) -> io::Result<()> {
-    if named.uid() == owner.uid || named.uid() == 0 {
+/// The lock file must already be the state directory owner's. One that
+/// belongs to anyone else, root included, may be a link to a file the user
+/// has no right to lock; the daemon leaves it alone and refuses to start.
+fn owned_by(named: &Metadata, path: &Path, owner: Owner) -> io::Result<()> {
+    if owner.owns(named) {
         return Ok(());
     }
     let why = format!(
-        "{} belongs to uid {}, neither the state directory's owner nor root",
+        "{} belongs to uid {}, not to the state directory's owner (uid {}); \
+         remove it and start the daemon again",
         path.display(),
-        named.uid()
+        named.uid(),
+        owner.uid
     );
     Err(io::Error::new(io::ErrorKind::PermissionDenied, why))
 }
@@ -119,13 +122,21 @@ fn trusted(named: &Metadata, path: &Path, owner: Owner) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ownership::attack;
+    use std::path::PathBuf;
+
+    /// A state directory that exists, with nothing in it.
+    fn state(name: &str) -> (PathBuf, Paths) {
+        let dir = std::env::temp_dir().join(format!("lights-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::resolve(Some(dir.clone().into()), None).unwrap();
+        (dir, paths)
+    }
 
     #[test]
     fn a_symlink_lock_is_refused_and_its_target_untouched() {
-        let dir = std::env::temp_dir().join(format!("lights-lock-link-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let paths = Paths::resolve(Some(dir.clone().into()), None).unwrap();
-        paths.ensure_dir().unwrap();
+        let (dir, paths) = state("lock-link");
         let target = dir.join("target");
         std::os::unix::fs::symlink(&target, paths.lock()).unwrap();
         let error = claim(&paths).unwrap_err();
@@ -135,17 +146,33 @@ mod tests {
     }
 
     #[test]
+    fn a_hard_linked_lock_owned_by_root_is_refused_and_never_chowned() {
+        // The attack on root's binary: link it at daemon.lock and wait for
+        // the root daemon to hand the lock to the user.
+        let (dir, paths) = state("lock-hardlink");
+        let before = attack::link_root_file(&paths.lock());
+        let error = claim(&paths).unwrap_err();
+        assert!(error.contains("belongs to uid 0"), "{error}");
+        attack::assert_root_file_untouched(before);
+        assert!(attack::still_links_root_file(&paths.lock()));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn only_one_daemon_per_state_directory() {
-        let dir = std::env::temp_dir().join(format!("lights-instance-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let paths = Paths::resolve(Some(dir.clone().into()), None).unwrap();
+        let (dir, paths) = state("instance");
         let first = claim(&paths).unwrap();
-        // The test runner created the directory, so it owns it.
+        // The test runner created the directory, so it owns it, and the
+        // lock it created is its own.
         assert_eq!(first.privileges.owner, Owner::of(&dir).unwrap());
+        let lock = fs::symlink_metadata(paths.lock()).unwrap();
+        assert!(first.privileges.owner.owns(&lock));
+        assert_eq!(lock.mode() & 0o777, PRIVATE);
         let second = claim(&paths).unwrap_err();
         assert!(second.contains("another lights daemon"), "{second}");
         drop(first);
+        // The existing lock, already the owner's, is used as it is.
         assert!(claim(&paths).is_ok());
-        std::fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -223,10 +223,6 @@ async fn subsystems(
         ),
         when(
             mode.serves_homekit(),
-            homekit.keep_store_owned(control.privileges.owner)
-        ),
-        when(
-            mode.serves_homekit(),
             supervise("bonjour", || homekit.advertise_once())
         ),
         when(

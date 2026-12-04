@@ -1,6 +1,5 @@
 # Dependency policy for cargo-deny, which scripts/build-mac runs before every
-# Mac build. Only advisories and sources are checked; licences are out of
-# scope.
+# Mac build. It checks advisories and sources.
 
 [graph]
 # The platform the binary is built for.

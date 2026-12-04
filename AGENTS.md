@@ -1,12 +1,13 @@
-# Rules for working on lights
+# Working on lights
 
-`lights` is a Rust HomeKit bridge for WiZ and Tuya bulbs on macOS (Apple
-Silicon). It is developed by AI coding agents, often several at once, each with
-finite context and no memory of earlier sessions. The rules below exist so that
-a file can be understood and changed without reading the rest of the program.
-They apply to people who change the code too.
+`lights` is a Rust HomeKit bridge for WiZ and Tuya bulbs that runs on an Apple
+Silicon Mac. Most of the work on it is done by AI coding agents, often several
+at once, each on one crate, with limited context and no memory of earlier
+sessions. The code is arranged so you can understand and change one file
+without reading the rest of the program, and these rules are what keep it that
+way. They apply just the same if you are a person.
 
-Before you start, read in this order:
+Before you start, read these in order:
 
 1. `ARCHITECTURE.md`.
 2. Your crate.
@@ -15,93 +16,96 @@ Before you start, read in this order:
 
 ## Ownership
 
-- Work inside the crate you were assigned.
-- The orchestrator is whoever assigned your task, either the coordinating agent
-  or a maintainer. Where a rule says approval, ask the orchestrator and wait
-  for the answer.
-- Other crates' public contracts are fixed. A crate's contract is the
-  `PUBLIC CONTRACT` block in its module docs: `lib.rs` in most crates;
-  `home.rs`, `hub.rs` and `homekit.rs` in `lights-core`. Changing one needs
-  approval.
-- `crates/domain` and the home schema (`crates/core/src/home.rs`,
-  `crates/core/src/home/`, `deploy/home.example.json`) are owned by the
-  orchestrator. If one of them needs to change, ask.
-- A new dependency needs approval. Declare it once, in the root `Cargo.toml`
-  under `[workspace.dependencies]`, with a comment saying why it is needed.
-- Cargo refuses crate versions published less than 7 days ago
-  (`.cargo/config.toml`). Don't work around the delay, because this program
-  holds a HomeKit bridge's private key.
-- READMEs, architecture notes and research notes are each written by a
-  separate writing session that is given the facts and the audience. Don't
-  improvise them during a code task. Supply verified facts to that session
-  instead.
+Stay inside the crate you were assigned. The orchestrator is whoever gave you
+the task. Where something below needs approval, ask the orchestrator and wait
+for the answer. If you can't get one, stop and report the question; don't
+guess.
+
+- **Public contracts are fixed, your own crate's included.** A crate's
+  contract is the `PUBLIC CONTRACT` block in its module docs: `lib.rs` in most
+  crates, and `home.rs`, `hub.rs` and `homekit.rs` in `lights-core`. Changing
+  one needs approval.
+- **The orchestrator owns `crates/domain` and the home schema**
+  (`crates/core/src/home.rs`, `crates/core/src/home/`,
+  `deploy/home.example.json`). Use them freely from any crate, but change
+  them only with approval.
+- **A new dependency needs approval.** Declare it once, in the root
+  `Cargo.toml` under `[workspace.dependencies]`, with a comment saying why it
+  is needed.
+- **Cargo refuses crate versions published less than 7 days ago**
+  (`.cargo/config.toml`). Don't work around the delay: this program holds a
+  HomeKit bridge's private key.
+- **Don't write docs during a code task.** READMEs, architecture notes and
+  research notes are each written in a separate writing session that is given
+  the facts and the audience. If a doc needs to change, hand that session the
+  facts you verified.
 
 ## Shape of the code
 
-- Use domain types at module boundaries (`Brightness`, `Kelvin`, `LightState`,
-  `Mac`) in place of raw integers, tuples or byte vectors. Parse wire formats
-  into types at the edge.
-- Make invalid states unrepresentable: constructors validate, and validated
-  types keep their fields private.
-- One concern per module. Past about 300 lines, consider splitting.
-- Keep pure logic (parsing, encoding, mapping, state machines) apart from I/O,
-  so it is unit-tested without sockets.
-- Outside tests, return errors; don't use `unwrap`, `expect`, `panic!` or slice
-  indexing. When the daemon crashes, the lights stop working.
-- `unsafe` appears only in `crates/bonjour/src/ffi/`, and every `unsafe` block
-  carries a `// SAFETY:` comment.
-- Every public item has a doc comment in domain terms. Comments give the
-  reason for the code and leave the code to say what it does.
-- `scripts/check` enforces these budgets:
+- Pass domain types across module boundaries (`Brightness`, `Kelvin`,
+  `LightState`, `Mac`), not raw integers, tuples or byte vectors. Parse wire
+  formats into types at the edge.
+- Make invalid states unrepresentable. Constructors validate, and a validated
+  type keeps its fields private.
+- One concern per module. Past about 300 lines, think about splitting.
+- Keep pure logic (parsing, encoding, mapping, state machines) apart from I/O
+  so it can be unit-tested without sockets.
+- Outside tests, return errors. No `unwrap`, `expect`, `panic!` or slice
+  indexing: if the daemon crashes, the lights stop working.
+- `unsafe` lives only in `crates/bonjour/src/ffi/`, and every `unsafe` block
+  has a `// SAFETY:` comment.
+- Every public item gets a doc comment written in domain terms. Comments say
+  why the code is the way it is; the code already says what it does.
 
-  | Limit | Value |
-  |---|---|
-  | Cyclomatic complexity per function | ≤ 10 |
-  | Cognitive complexity per function | ≤ 12 |
-  | Lines per function | ≤ 50 |
-  | Arguments per function | ≤ 5 |
-  | Nesting depth | ≤ 4 |
-  | Lines per source file | ≤ 500 |
+`scripts/check` enforces these budgets:
 
-  When you hit a budget, restructure the code. Don't use `#[allow]` to get past
-  one.
+| Limit | Value |
+|---|---|
+| Cyclomatic complexity per function | ≤ 10 |
+| Cognitive complexity per function | ≤ 12 |
+| Lines per function | ≤ 50 |
+| Arguments per function | ≤ 5 |
+| Nesting depth | ≤ 4 |
+| Lines per source file | ≤ 500 |
+
+When you hit one, restructure the code. Don't reach for `#[allow]`.
 
 ## Tests
 
-- Test every parser and encoder against vectors from the reference
-  implementation. Agreement with the code's own output is not enough. The
-  references are Home Assistant (colour, HomeKit mapping), pyhap, pywizlight,
-  tinytuya, tuya_local (Tuya data points) and python-zeroconf (TXT encoding).
-- Where there is no reference implementation, test against captures of the
-  real system, with personal data replaced, or against a specification's own
-  examples. Two tests already work this way: the IGMP report is the macOS
-  kernel's own report, captured, and the `arp` parser is tested against line
-  shapes that macOS's `/usr/sbin/arp` prints.
+A parser or encoder that only agrees with its own output hasn't been tested.
+Test each one against vectors from the reference implementation: Home
+Assistant (colour, HomeKit mapping), pyhap, pywizlight, tinytuya, tuya_local
+(Tuya data points) and python-zeroconf (TXT encoding). New vectors come
+from running the reference library; record their provenance with them.
+
+Where there is no reference implementation, use captures of the real system
+with the personal data replaced, or the examples in a specification. Two tests
+already work this way: the IGMP report is compared with a captured report from
+the macOS kernel, and the `arp` parser is fed lines in the formats macOS's
+`/usr/sbin/arp` prints.
+
 - Existing fixtures are the `*_vectors.json` files beside the code,
   `crates/hap-pairing/testdata/` and `crates/core/testdata/`.
-- Record the provenance of every fixture you add (library, version, how the
-  values were produced), either in a `provenance` field or in the doc comment
-  of the test that loads it.
-- Generating new vectors means running the reference Python libraries.
+- Record where every fixture you add came from (library, version, how the
+  values were produced), in a `provenance` field or in the doc comment of the
+  test that loads it.
 - Tests send nothing to real bulbs or to a real HomeKit bridge.
-- Tests and fixtures hold no real secrets and no one's real device ids. Use
-  the fictional example home, `deploy/home.example.json`, which tests reach as
-  `crate::example` in `crates/lights`.
+- Tests and fixtures hold no real secrets and nobody's real device ids. Use
+  the fictional example home, `deploy/home.example.json`, which tests in
+  `crates/lights` reach as `crate::example`.
 
 ## Personal data
 
-- Never commit an operator's `home.json`, `hap.json` or `secrets.json`, or any
-  real MAC address, device id, IP address, username or host name. This covers
-  code, comments, fixtures, docs and commit messages.
-- Facts about one machine go in gitignored files or in the state directory
-  (`$LIGHTS_HOME` if set, else `~/Library/Application Support/lights/`), and
-  stay out of every committed file. What is installed on a particular machine,
-  the names and addresses of machines and networks, and the quirks of one
-  network are facts of this kind.
-- Notes for agents about the local machine belong in `CLAUDE.local.md` at the
-  repository root, which is gitignored and which Claude Code loads
-  automatically.
-- In examples use documentation values: `192.0.2.0/24` addresses,
+- Never commit anyone's `home.json`, `hap.json` or `secrets.json`, or any real
+  MAC address, device id, IP address, username or host name. That covers code,
+  comments, fixtures, docs and commit messages.
+- Facts about one machine stay out of every committed file: what is installed
+  on it, the names and addresses of machines and networks, the quirks of one
+  network. They go in gitignored files or in the state directory
+  (`$LIGHTS_HOME` if set, else `~/Library/Application Support/lights/`).
+- Notes for agents about the local machine go in `CLAUDE.local.md` at the
+  repository root. It is gitignored, and Claude Code loads it automatically.
+- Examples use documentation values: `192.0.2.0/24` addresses,
   locally-administered MACs such as `02:00:00:00:00:01`, and `example-...`
   names.
 
@@ -119,36 +123,44 @@ cargo test -p <crate>       # one crate's tests
 
 `<crate>` is the package name, for example `lights-wiz`.
 
-- A binary started from a non-root shell on the Mac cannot reach the LAN,
-  because macOS Local Network privacy blocks it. For a read-only probe use
-  Apple's own `nc`:
-  `printf '{"method":"getPilot","params":{}}' | nc -u -w2 <ip> 38899`
-- `sudo scripts/deploy` installs a new build and needs an administrator's
-  password, which an agent cannot type. Prepare everything first, then ask a
-  person to run it, once.
+macOS Local Network privacy stops a binary you start from a non-root shell
+from sending UDP on the LAN or registering Bonjour services (inbound TCP still
+works), and it does so silently. If you need a read-only look at a bulb, use
+Apple's own `nc`, with the bulb's address in place of `192.0.2.20`:
+
+```
+printf '{"method":"getPilot","params":{}}' | nc -u -w2 192.0.2.20 38899
+```
+
+`sudo scripts/deploy` installs a new build. It needs an administrator's
+password, which an agent cannot type. Run `scripts/build-mac` and have it
+pass, then ask a person to run `sudo scripts/deploy`, once.
 
 ## Work outside a crate
 
-Some tasks touch `scripts/`, `fuzz/` or `deny.toml`. The quality gate does not
-cover these, so what follows is guidance, and your final report should say what
-you checked and how.
+Some tasks touch `scripts/`, `fuzz/` or `deny.toml`. The gate doesn't cover
+these, so say in your final report what you checked and how. The gate itself
+needs `rust-code-analysis-cli` and `jq`; `docs/research/build.md` lists every
+tool the scripts use and how to install it.
 
-The scripts in `scripts/` must work under bash 3.2, the `/bin/bash` that macOS
-ships. `bash -n <script>` catches syntax errors.
-
-`install`, `deploy` and `uninstall` run as root. Nothing the user can write
-should make root run, or write to, a file of the user's choosing. The location
-of the log is an example of this, and `SECURITY.md` gives the reasoning.
-
-`fuzz/` is its own cargo workspace with its own lockfile.
-`scripts/fuzz` builds and runs it.
-
-`deny.toml` is the dependency audit's policy. An ignored advisory carries its
-reason and when to revisit it, as the existing entry does.
+- **`scripts/`** must work under bash 3.2, the `/bin/bash` that macOS ships.
+  `bash -n <script>` catches syntax errors.
+- **`install`, `deploy` and `uninstall` run as root.** A program running as
+  the user must never be able to make root run, or write to, a file of its
+  choosing without someone typing the administrator's password. Where the log
+  lives is one example; `SECURITY.md` has the reasoning.
+- **`fuzz/`** is its own cargo workspace with its own lockfile, so the gate
+  doesn't compile the fuzz harnesses. `scripts/fuzz` builds and runs them. If
+  you change code a fuzz target uses, check that `scripts/fuzz` still builds.
+- **`deny.toml`** is the dependency audit's policy. An ignored advisory
+  carries its reason and when to revisit it, as the existing entry does.
 
 ## Done means
 
 - `scripts/check -p <your crate>` passes with zero warnings.
 - The public contract is unchanged, or the change was approved.
 - Your final report lists what you built, where the test vectors came from,
-  anything you are unsure of, and the complexity report's top five functions.
+  anything you are unsure of, and the top five functions in the complexity
+  report.
+- It also names any statement in the docs that your change made untrue, so
+  that doc's writing session can fix it.

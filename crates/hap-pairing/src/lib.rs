@@ -10,8 +10,11 @@
 //! bytes. `lights-hap-server` owns sockets and HTTP.
 //!
 //! PUBLIC CONTRACT (other crates depend on it; changes need the orchestrator):
-//! [`Identity`], [`Pairing`], [`Store`], [`Handshake`], [`SetupReply`],
-//! [`VerifyReply`], [`Verified`], [`Controller`], [`Cipher`], [`BadFrame`], [`pairings`],
+//! [`Identity`], [`Pairing`], [`Store`] (its `save` writes a fresh file,
+//! made with `create_new`, and gives it to the owner of the directory it is
+//! saved in through its own descriptor, before the rename, when that owner
+//! is not the process's), [`Handshake`], [`SetupReply`], [`VerifyReply`],
+//! [`Verified`], [`Controller`], [`Cipher`], [`BadFrame`], [`pairings`],
 //! [`PairingsReply`], [`TlvError`], [`refusal`].
 
 use std::fmt;
@@ -125,7 +128,12 @@ impl Store {
         store::load(path)
     }
 
-    /// Write atomically (temp file + rename), mode 0600.
+    /// Write atomically (temp file + rename), mode 0600, owned by the owner
+    /// of the directory it is saved in. The temp file is always new
+    /// (`create_new`); when the directory's owner is not this process (root
+    /// saving in a user's directory), the new file is handed over through
+    /// its own descriptor before the rename. The owner of an existing file,
+    /// or of anything at either name, is never changed.
     pub fn save(&self, path: &Path) -> io::Result<()> {
         store::save(self, path)
     }

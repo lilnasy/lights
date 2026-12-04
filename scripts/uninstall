@@ -11,10 +11,12 @@ set -euo pipefail
 label=local.lights
 plist=/Library/LaunchDaemons/$label.plist
 bin_dir=/usr/local/libexec/lights
+run_dir=/var/run/lights   # where the daemon, as root, binds its control socket
 
 launchctl bootout "system/$label" 2>/dev/null || true   # not loaded is fine
 for _ in $(seq 20); do launchctl print "system/$label" >/dev/null 2>&1 || break; sleep 0.5; done
 launchctl disable "system/$label"   # a stray plist copy cannot start it at boot
 rm -f "$plist"
 rm -rf "$bin_dir"                    # lights and lights.previous
-echo "removed $label and $bin_dir"
+rm -rf "$run_dir"                    # any socket a crashed daemon left
+echo "removed $label, $bin_dir and $run_dir"

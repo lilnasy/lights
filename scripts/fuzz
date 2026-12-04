@@ -14,7 +14,9 @@
 # fuzz/runs/<target>/{corpus,artifacts}, alongside seeds rebuilt by
 # fuzz/seeds.sh on every run; each run's libFuzzer log is
 # fuzz/runs/<target>/log. Reproduce one crash with
-#   cargo +nightly fuzz run -O -a [-s none] <target> fuzz/runs/<target>/artifacts/<artifact>
+#   cargo +nightly fuzz run -O -a <target> fuzz/runs/<target>/artifacts/<artifact>
+# or, for the targets built without a sanitizer,
+#   CARGO_TARGET_DIR=$PWD/fuzz/target/nosan cargo +nightly fuzz run -O -a -s none <target> <artifact path>
 set -euo pipefail
 cd "$(dirname "$0")/.."
 targets=${1:-all}

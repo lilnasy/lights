@@ -4,9 +4,8 @@
 //! even when the root daemon writes it (see [`crate::ownership`]).
 
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, File};
 use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::ownership::{self, Owner};
@@ -38,14 +37,7 @@ pub fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
 /// Create `path` (it must not exist) as 0600 for `owner` and write
 /// `contents` durably.
 fn write_new(path: &Path, contents: &[u8], owner: Owner) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(PRIVATE)
-        .open(path)?;
-    // `mode` is filtered by the umask; set it outright.
-    file.set_permissions(Permissions::from_mode(PRIVATE))?;
-    ownership::hand_over_open(&file, path, owner)?;
+    let mut file = ownership::create_owned(path, owner, PRIVATE)?;
     file.write_all(contents)?;
     file.sync_all()
 }
@@ -59,7 +51,7 @@ fn sync_directory(path: &Path) {
 }
 
 /// The directory `path` is in.
-fn directory(path: &Path) -> &Path {
+pub fn directory(path: &Path) -> &Path {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
@@ -76,6 +68,9 @@ fn temp_path(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ownership::attack;
+    use std::fs::Permissions;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("lights-files-{name}-{}", std::process::id()));
@@ -123,6 +118,23 @@ mod tests {
         write_private(&path, b"{}").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
         assert_eq!(mode_of(&path), 0o600);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hard_links_at_either_name_are_replaced_not_written_through() {
+        let dir = scratch("hardlink");
+        let path = dir.join("mode");
+        let before = attack::link_root_file(&path);
+        attack::link_root_file(&temp_path(&path));
+        write_private(&path, b"standby\n").unwrap();
+        attack::assert_root_file_untouched(before);
+        assert!(!attack::still_links_root_file(&path));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "standby\n");
+        let written = fs::metadata(&path).unwrap();
+        assert_eq!(written.uid(), Owner::of(&dir).unwrap().uid);
+        assert_eq!(written.nlink(), 1);
+        assert!(!temp_path(&path).exists());
         fs::remove_dir_all(dir).unwrap();
     }
 }

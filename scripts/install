@@ -69,7 +69,9 @@ plutil -lint "$rendered" >/dev/null
 mkdir -p "$(dirname "$log")"
 chown root:wheel "$(dirname "$log")"
 chmod 755 "$(dirname "$log")"
-[ -f "$log" ] && [ ! -L "$log" ] || { rm -rf "$log"; : > "$log"; }
+# A log with a second name may be someone's hard link to a file of root's,
+# which the chown below would give away; start a new one.
+[ -f "$log" ] && [ ! -L "$log" ] && [ "$(stat -f %l "$log")" -eq 1 ] || { rm -rf "$log"; : > "$log"; }
 chown "$user:$group" "$log"
 chmod 600 "$log"
 
